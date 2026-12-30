@@ -13,6 +13,11 @@
   - 注意共存网段：如果某个 UniVPN 项目下发的内网路由/IP 与 iNode 隧道网段重叠（例如两边都分配 `10.0.6.0/24`），两边都会连上但重叠网段路由会冲突；选择网段互不重叠的 UniVPN 项目（例如 `192.168.x.x` 地址池的项目）即可与 iNode 同时稳定在线。
 - **安装包已集成厂家内核二进制**：没有安装官方 UniVPN 的机器，只要安装一次内核服务（Windows）或执行 `.pkg`（macOS）即可使用，无需安装厂家完整客户端。
 - **跨平台配置备份互导**：支持导出/导入配置 zip（`sysconfig.ini` + `key.ini` + `config/*.ini`），Windows 的 GB18030 编码与 macOS 的 UTF-8 编码自动转换。
+- **直接在切换器中新增连接（macOS）**：不用打开官方客户端界面，就能在菜单栏切换器里新增 **UniVPN 项目** 或 **iNode 场景**。
+  - **UniVPN**：自动写网关 `config/*.ini` 与会话槽位，密码通过厂家内核 `UniVPNCS` 官方接口加密成 `ProfileInfo` 落盘（全程不在磁盘留下明文密码）；新增时若内核未在运行，保存后会自动退出内核不驻留后台。
+  - **iNode**：自动分配新场景编号 `coid`，密码调用 iNode 自带 `libiNodeUtility.dylib` 加密库写入新 `<coid>.icnf`，并更新 `locations.xml`，保存后立即可无界面连接（需本机 iNode 后台认证服务已安装运行）。
+  - Windows 托盘版本次暂未加入“新增连接”入口，可用「导入配置备份」或官方客户端先配好。
+
 - **自带隐私清理**：安装包只带出厂空白模板，绝不包含任何个人账号、密码密文或公司网关配置；账号配置来自你自己本机已有配置或自行导入的备份 zip。
 
 ## 下载安装（Releases）
@@ -38,6 +43,7 @@
 2. 打开 `VPN切换器.app`（如提示未签名，可在“系统设置 → 隐私与安全性”中允许打开），顶部菜单栏出现图标。
 3. 第一次使用：菜单中选择 **导入配置**（导入之前用官方 UniVPN 或从 Windows 切换器导出的配置 zip），或在菜单中选择已识别出的本地配置项目。
 4. macOS 菜单内可直接一键连接/切换/断开 iNode 场景（无界面内核直控）；两者互不抢占，可同时在线。
+5. 菜单底部点击 **新增 iNode 连接…** 或 **新增 UniVPN 连接…** 可弹出表单直接录入名称、网关地址（支持 `IP:端口` 或域名，UniVPN 默认端口 `10443`、iNode 默认端口 `10444`）、用户名和密码；保存成功即出现在上方列表中，无需启动官方界面。
 
 ## 命令行用法
 
@@ -57,6 +63,12 @@ vpnctl --uni 4                  按序号或配置名或用户名连接 UniVPN�
 vpnctl --uni-disconnect         优雅断开 UniVPN 并退出内核
 vpnctl --inode <场景名|coid>    连接指定 iNode 场景（内核直控，无需官方窗口/菜单栏 App 常驻，约 4–5 秒上线）
 vpnctl --inode-disconnect       断开 iNode（无界面直控）
+vpnctl --add-inode <名称> <网关[:端口]> <用户名> <密码>    直接新增 iNode 场景
+vpnctl --add-uni <名称> <网关[:端口]> <用户名> <密码>      直接新增 UniVPN 项目
+```
+密码参数填 `-` 可从标准输入读入密码，避免留在终端历史与进程参数中，例如：
+```bash
+read -s VPNPW && echo "$VPNPW" | vpnctl --add-uni 新项目A vpn.example.com:10443 myuser - && unset VPNPW
 ```
 另外绿色版 zip 内 App 的 `Contents/Resources/vpnctl` 也可直接使用。
 

@@ -427,17 +427,22 @@ final class UniCoreManager {
         return b
     }
 
-    private func makeSessCfgBody(_ gwStr: String, _ user: String, _ profile: String) -> [UInt8] {
-        let b64 = "AAAAAQAAAAEAAAABAAAAADEyMC44Ny43Ny4yOjEwNDQzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAOWNl+aWueS4nOa1ty5pbmkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABkeC1kc2QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
-        guard let data = Data(base64Encoded: b64), data.count == 808 else { return [UInt8](repeating: 0, count: 808) }
-        var b = [UInt8](data)
-        for i in 16..<150 { b[i] = 0 }
+    private func makeSessCfgBody(_ gwStr: String, _ user: String, _ profile: String, password: String = "", autoLogin: Bool = true) -> [UInt8] {
+        // 808 字节会话结构体（字段偏移经 UniVPNCS 写会话处理函数核实）：
+        // +0 ConnectType, +4 RemPwd, +8 AutoLogin, +0xc AuthType,
+        // +0x10 LastLoginAddr, +0xa0 ProfileName, +0x125 ProfileUser, +0x225 CertFingerprint, +0x2a6 明文密码
+        var b = [UInt8](repeating: 0, count: 808)
+        // UniVPNCS 处理函数入口（0x100015820）会对偏移 0/4/8/12 的 u32 做 bswap，故必须按大端写入
+        b[3] = 1
+        b[7] = 1
+        b[11] = autoLogin ? 1 : 0
+        b[15] = 0
         putString(&b, 16, 130, gwStr)
-        for i in 160..<285 { b[i] = 0 }
         putString(&b, 160, 120, profile)
-        for i in 293..<420 { b[i] = 0 }
         putString(&b, 293, 120, user)
-        return Array(b[0..<808])
+        putString(&b, 549, 128, "")
+        putString(&b, 678, 128, password)
+        return b
     }
 
     // MARK: Lifecycle
@@ -778,5 +783,189 @@ final class UniCoreManager {
         stateLock.unlock()
         persistState(connected: false)
         return true
+    }
+
+    // MARK: 新增 UniVPN 连接（写网关 ini + 会话槽位，密码交由厂家 CS 内核加密落盘 ProfileInfo）
+
+    /// 解析用户输入的网关（支持纯 IP/域名、`host:port`、`https://host:port/`），缺省端口由调用方给出
+    static func parseGateway(_ raw: String, defaultPort: Int) -> (host: String, port: Int)? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["https://", "http://", "sslvpn://", "vpn://"] where s.lowercased().hasPrefix(prefix) {
+            s = String(s.dropFirst(prefix.count))
+        }
+        if let slash = s.firstIndex(of: "/") { s = String(s[..<slash]) }
+        guard !s.isEmpty else { return nil }
+        var host = s
+        var port = defaultPort
+        if s.hasPrefix("["), let closeB = s.firstIndex(of: "]") {
+            host = String(s[s.index(after: s.startIndex)..<closeB])
+            let rest = s[s.index(after: closeB)...]
+            if rest.hasPrefix(":"), let p = Int(rest.dropFirst()), (1...65535).contains(p) { port = p }
+        } else if s.filter({ $0 == ":" }).count == 1, let colon = s.firstIndex(of: ":") {
+            host = String(s[..<colon])
+            guard let p = Int(s[s.index(after: colon)...]), (1...65535).contains(p) else { return nil }
+            port = p
+        }
+        host = host.trimmingCharacters(in: .whitespaces)
+        guard !host.isEmpty, host.rangeOfCharacter(from: CharacterSet(charactersIn: " \t\n\r=<>")) == nil else { return nil }
+        return (host, port)
+    }
+
+    /// 返回新增的 UniSession；若调用前内核未运行且未建立隧道，保存完成后会关闭内核不驻留后台
+    @discardableResult
+    func addSession(name: String, gateway: String, user: String, password: String, autoLogin: Bool = true) throws -> UniSession {
+        var cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanName.lowercased().hasSuffix(".ini") { cleanName = String(cleanName.dropLast(4)) }
+        guard !cleanName.isEmpty, cleanName.count <= 40,
+              cleanName.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\\n\r")) == nil else {
+            throw UniCoreError.message("项目名称不能为空、不能含路径分隔符，且长度不超过 40 字")
+        }
+        let profile = cleanName + ".ini"
+        if VPNCore.loadUniSessions().contains(where: { $0.profile.caseInsensitiveCompare(profile) == .orderedSame }) {
+            throw UniCoreError.message("已存在同名 UniVPN 项目：\(cleanName)")
+        }
+        guard let (host, port) = Self.parseGateway(gateway, defaultPort: 10443) else {
+            throw UniCoreError.message("网关地址格式不正确（示例：1.2.3.4:10443 或 vpn.example.com）")
+        }
+        let cleanUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty, cleanUser.count <= 100 else {
+            throw UniCoreError.message("用户名不能为空且不超过 100 字符")
+        }
+        let pwBytes = Array(password.utf8)
+        guard !pwBytes.isEmpty, pwBytes.count < 127, !password.contains("\n"), !password.contains("\r"), !password.contains("\0") else {
+            throw UniCoreError.message("密码不能为空、不超过 120 个英文字节，且不能包含换行")
+        }
+
+        let fm = FileManager.default
+        let cfgPath = uniDir + "/config/" + profile
+        let prevCfgData = fm.contents(atPath: cfgPath)
+        let originalSys = try String(contentsOfFile: sysIniPath, encoding: .utf8)
+
+        // 1. 写网关 profile ini（与官方 config/*.ini 结构一致）
+        let gwIni = """
+        [GLOBAL]
+        iConnectionType = 1
+        Description = 
+        sign_certificate = 
+        encryp_certificate = 
+        GatewayAddress = \(host)
+        GatewayPort = \(port)
+        TunnelMode = 2
+        PreflinkEnable = 0
+        DefaultGateway = -1
+        iroutecoverEnable = 1
+        igmalgorithmEnable = 0
+        PreflinkTotal = 0
+
+        [PreLink0]
+        GatewayAddress = \(host)
+        GatewayPort = \(port)
+
+        """
+        try gwIni.write(toFile: cfgPath, atomically: true, encoding: .utf8)
+
+        // 2. 在 sysconfig.ini 里占用第一个空 Session 槽位（或追加新槽位），不触碰 [UserN] 备选账号段
+        let blockBody = [
+            "ConnectType = 1",
+            "RemPwd = 1",
+            "ProfileName = \(profile)",
+            "ProfileUser = \(cleanUser)",
+            "ProfileInfo = ",
+            "AutoLogin = \(autoLogin ? 1 : 0)",
+            "LastLoginAddr = \(host):\(port)",
+            "AuthType = 0",
+            "CertFingerprint = ",
+        ]
+        var lines = originalSys.components(separatedBy: "\n")
+        func sectionNum(_ line: String) -> Int? {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard t.hasPrefix("[Session"), t.hasSuffix("]") else { return nil }
+            return Int(t.dropFirst(8).dropLast())
+        }
+        var emptyBlock: (Int, Int)? = nil
+        var maxSessionNum = -1
+        var i = 0
+        while i < lines.count {
+            if let n = sectionNum(lines[i]) {
+                var j = i + 1
+                while j < lines.count {
+                    let t = lines[j].trimmingCharacters(in: .whitespaces)
+                    if t.hasPrefix("[") && t.hasSuffix("]") { break }
+                    j += 1
+                }
+                maxSessionNum = max(maxSessionNum, n)
+                if n >= 0 && n < 128 && emptyBlock == nil {
+                    let hasProfile = lines[(i + 1)..<j].contains { l in
+                        let lt = l.trimmingCharacters(in: .whitespaces)
+                        guard lt.hasPrefix("ProfileName"), let eq = lt.firstIndex(of: "=") else { return false }
+                        return !lt[lt.index(after: eq)...].trimmingCharacters(in: .whitespaces).isEmpty
+                    }
+                    if !hasProfile { emptyBlock = (i, j) }
+                }
+            }
+            i += 1
+        }
+
+        let slotNum: Int
+        if let (s, e) = emptyBlock {
+            slotNum = sectionNum(lines[s])!
+            lines.replaceSubrange((s + 1)..<e, with: blockBody)
+        } else {
+            let n = max(0, maxSessionNum + 1)
+            guard n < 128 else {
+                throw UniCoreError.message("UniVPN Session 槽位已满（128）")
+            }
+            slotNum = n
+            while lines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { lines.removeLast() }
+            lines.append("")
+            lines.append("[Session\(slotNum)]")
+            lines.append(contentsOf: blockBody)
+            lines.append("")
+        }
+        try lines.joined(separator: "\n").write(toFile: sysIniPath, atomically: true, encoding: .utf8)
+
+        let wasKernelAlive = kernelAlive
+        do {
+            if !kernelAlive { try startKernel() }
+            let (hSC, _) = try rpc(9, 3, makeSessCfgBody("\(host):\(port)", cleanUser, profile, password: password, autoLogin: autoLogin), timeout: 20)
+            guard hSC.count >= 5, hSC[4] == 0xd0004 else {
+                let code = hSC.count >= 5 ? hSC[4] : 0
+                throw UniCoreError.message(String(format: "内核保存会话配置返回异常 0x%x", code))
+            }
+            // 验证厂家已加密写入 ProfileInfo
+            guard let savedTxt = try? String(contentsOfFile: sysIniPath, encoding: .utf8) else {
+                throw UniCoreError.message("保存后读取 sysconfig.ini 失败")
+            }
+            let savedLines = savedTxt.components(separatedBy: "\n")
+            var inTarget = false
+            var encryptedOk = false
+            for l in savedLines {
+                let t = l.trimmingCharacters(in: .whitespaces)
+                if t.hasPrefix("[") && t.hasSuffix("]") {
+                    inTarget = (t == "[Session\(slotNum)]")
+                    continue
+                }
+                if inTarget, t.hasPrefix("ProfileInfo"), let eq = t.firstIndex(of: "=") {
+                    let v = t[t.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+                    if v.count >= 32 { encryptedOk = true }
+                }
+            }
+            guard encryptedOk else {
+                throw UniCoreError.message("密码加密结果未写入 ProfileInfo")
+            }
+
+            // 若本次仅为新增配置临时拉起内核，保存后关闭内核，不在后台驻留
+            if !wasKernelAlive && !tunnConnected {
+                _ = disconnectGraceful(stopKernelToo: true)
+            }
+            let idx = VPNCore.loadUniSessions().first(where: { $0.profile == profile })?.index ?? slotNum
+            return UniSession(index: idx, profile: profile, user: cleanUser, lastAddr: "\(host):\(port)")
+        } catch {
+            // 失败回滚配置与网关文件
+            try? originalSys.write(toFile: sysIniPath, atomically: true, encoding: .utf8)
+            if let prev = prevCfgData { try? prev.write(to: URL(fileURLWithPath: cfgPath)) } else { try? fm.removeItem(atPath: cfgPath) }
+            if !wasKernelAlive && !tunnConnected { _ = disconnectGraceful(stopKernelToo: true) }
+            throw error
+        }
     }
 }

@@ -134,10 +134,64 @@ final class VPNController: ObservableObject {
         }
     }
 
+    func addConnection(kind: String, name: String, gateway: String, user: String, password: String, completion: @escaping (Bool, String) -> Void) {
+        guard !busy else { completion(false, "当前有任务正在执行，请稍后再试"); return }
+        busy = true
+        message = "正在新增 \(kind == "inode" ? "iNode" : "UniVPN") 连接：\(name)…"
+        workQueue.async {
+            let res = kind == "inode"
+                ? VPNCore.addINodeConnection(name: name, gateway: gateway, user: user, password: password)
+                : VPNCore.addUniConnection(name: name, gateway: gateway, user: user, password: password)
+            DispatchQueue.main.async {
+                self.busy = false
+                self.message = res.1
+                self.refresh()
+                completion(res.0, res.1)
+            }
+        }
+    }
+
+    func openAddConnectionWindow(kind: String) {
+        AddConnectionWindowController.shared.show(kind: kind) { [weak self] k, n, g, u, p, done in
+            self?.addConnection(kind: k, name: n, gateway: g, user: u, password: p, completion: done)
+                ?? done(false, "控制器未就绪")
+        }
+    }
+
+    private func handleAddRequest(_ uuid: String) {
+        guard uuid.rangeOfCharacter(from: CharacterSet.alphanumerics.inverted) == nil else { return }
+        let home = NSHomeDirectory() + "/.UniVPN"
+        let reqPath = "\(home)/.vpnswitcher_add_\(uuid).json"
+        let resPath = "\(home)/.vpnswitcher_add_\(uuid).result.json"
+        defer { try? FileManager.default.removeItem(atPath: reqPath) }
+        guard let data = FileManager.default.contents(atPath: reqPath),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] else {
+            let err: [String: Any] = ["ok": false, "msg": "读取新增请求失败"]
+            if let d = try? JSONSerialization.data(withJSONObject: err) { try? d.write(to: URL(fileURLWithPath: resPath), options: .atomic) }
+            return
+        }
+        addConnection(kind: obj["kind"] ?? "uni",
+                      name: obj["name"] ?? "",
+                      gateway: obj["gateway"] ?? "",
+                      user: obj["user"] ?? "",
+                      password: obj["password"] ?? "") { ok, msg in
+            let out: [String: Any] = ["ok": ok, "msg": msg]
+            if let d = try? JSONSerialization.data(withJSONObject: out) {
+                try? d.write(to: URL(fileURLWithPath: resPath), options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: resPath)
+            }
+        }
+    }
+
     func handleURL(_ url: URL) {
         guard url.scheme == "vpnswitcher" else { return }
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let items = comps?.queryItems ?? []
+        if url.host == "add-uni" || url.host == "add-inode" {
+            let uuid = items.first(where: { $0.name == "req" })?.value ?? ""
+            handleAddRequest(uuid)
+            return
+        }
         if url.host == "uni-disconnect" || url.host == "uni_disconn" {
             disconnectUni()
             return
@@ -230,11 +284,119 @@ struct MenuContentView: View {
             }
         }
         Divider()
+        Button("新增 iNode 连接…") { controller.openAddConnectionWindow(kind: "inode") }
+            .disabled(controller.busy)
+        Button("新增 UniVPN 连接…") { controller.openAddConnectionWindow(kind: "uni") }
+            .disabled(controller.busy)
+        Divider()
         Button("导入 UniVPN 配置备份…") { controller.importConfig() }
             .disabled(controller.busy)
         Button("导出 UniVPN 配置备份…") { controller.exportConfig() }
         Button("刷新状态") { controller.refreshManually() }
         Button("退出 VPN切换器") { controller.quitApp() }
+    }
+}
+
+// MARK: - 新增连接小窗口
+
+typealias AddSubmitHandler = (_ kind: String, _ name: String, _ gateway: String, _ user: String, _ password: String, _ done: @escaping (Bool, String) -> Void) -> Void
+
+final class AddConnectionWindowController {
+    static let shared = AddConnectionWindowController()
+    private var window: NSWindow?
+
+    func show(kind: String, onSubmit: @escaping AddSubmitHandler) {
+        if let w = window, w.isVisible {
+            w.close()
+        }
+        let form = AddConnectionFormView(initialKind: kind, onSubmit: onSubmit) { [weak self] in
+            self?.window?.close()
+            self?.window = nil
+        }
+        let hosting = NSHostingController(rootView: form)
+        let w = NSWindow(contentViewController: hosting)
+        w.title = "新增 VPN 连接"
+        w.styleMask = [.titled, .closable, .miniaturizable]
+        w.isReleasedWhenClosed = false
+        w.level = .floating
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        w.center()
+        window = w
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+    }
+}
+
+struct AddConnectionFormView: View {
+    @State var kind: String
+    @State var name: String = ""
+    @State var gateway: String = ""
+    @State var user: String = ""
+    @State var password: String = ""
+    @State var saving: Bool = false
+    @State var errorText: String = ""
+    let onSubmit: AddSubmitHandler
+    let onClose: () -> Void
+
+    init(initialKind: String, onSubmit: @escaping AddSubmitHandler, onClose: @escaping () -> Void) {
+        _kind = State(initialValue: initialKind)
+        self.onSubmit = onSubmit
+        self.onClose = onClose
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("新增 VPN 连接").font(.headline)
+            Picker("类型", selection: $kind) {
+                Text("UniVPN（项目）").tag("uni")
+                Text("iNode（场景）").tag("inode")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            Form {
+                TextField("名称：", text: $name, prompt: Text(kind == "uni" ? "例如：新项目A" : "例如：新项目场景"))
+                TextField("网关地址：", text: $gateway, prompt: Text(kind == "uni" ? "IP 或域名，默认端口 10443" : "IP 或域名，默认端口 10444"))
+                TextField("用户名：", text: $user, prompt: Text("登录账号"))
+                SecureField("密码：", text: $password, prompt: Text("登录密码（加密保存）"))
+            }
+            .formStyle(.grouped)
+            .frame(minHeight: 180, maxHeight: 210)
+
+            Text(kind == "uni"
+                 ? "说明：密码由 UniVPN 内核官方加密接口写入 ProfileInfo，无需安装/启动官方界面；网关也可填 https://host:port。"
+                 : "说明：密码调用 iNode 官方动态库加密写入新场景 .icnf，保存后立即出现在菜单列表中。")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if !errorText.isEmpty {
+                Text(errorText).font(.callout).foregroundColor(.red).fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { onClose() }.keyboardShortcut(.cancelAction)
+                Button(saving ? "保存中…" : "保存连接") { submit() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(saving || name.trimmingCharacters(in: .whitespaces).isEmpty || gateway.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 470)
+    }
+
+    private func submit() {
+        errorText = ""
+        saving = true
+        let k = kind, n = name, g = gateway, u = user, p = password
+        onSubmit(k, n, g, u, p) { ok, msg in
+            DispatchQueue.main.async {
+                self.saving = false
+                password = ""
+                if ok { self.onClose() } else { self.errorText = msg }
+            }
+        }
     }
 }
 

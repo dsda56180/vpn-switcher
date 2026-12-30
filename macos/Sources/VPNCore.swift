@@ -425,6 +425,161 @@ enum VPNCore {
         return !iNodeStatus().connected
     }
 
+    // MARK: 在切换器中直接新增连接（iNode 场景 / UniVPN 项目）
+
+    private static func encryptINodePassword(_ plain: [UInt8]) -> String? {
+        guard let h = inodeCryptoHandle, let sym = dlsym(h, "utl_encrpt"), !plain.isEmpty else { return nil }
+        typealias EncFn = @convention(c) (UnsafeMutablePointer<CChar>, Int32, UnsafePointer<CChar>, Int32, UnsafeMutableRawPointer?) -> Int32
+        let fn = unsafeBitCast(sym, to: EncFn.self)
+        var out = [CChar](repeating: 0, count: 1024)
+        let cap = Int32(out.count)
+        let rc = plain.withUnsafeBytes { raw -> Int32 in
+            guard let base = raw.baseAddress else { return -1 }
+            return fn(&out, cap, base.assumingMemoryBound(to: CChar.self), Int32(plain.count), nil)
+        }
+        guard rc == 0 else { return nil }
+        let enc = String(cString: out)
+        // 自校验：确保厂家解密函数能解回原文
+        guard let back = decryptINodePassword(enc), back == plain else { return nil }
+        return enc
+    }
+
+    private static func inodeRemoteIPInt(_ host: String) -> UInt32 {
+        var addr = in_addr()
+        if inet_pton(AF_INET, host, &addr) == 1 { return addr.s_addr }
+        // 域名则解析第一个 IPv4 地址；失败返回 0（连接负载会走 STRREMOTEHOST 域名）
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>? = nil
+        if getaddrinfo(host, nil, &hints, &res) == 0, let r = res {
+            defer { freeaddrinfo(res) }
+            if let sa = r.pointee.ai_addr?.withMemoryRebound(to: sockaddr_in.self, capacity: 1, { $0.pointee }) {
+                return sa.sin_addr.s_addr
+            }
+        }
+        return 0
+    }
+
+    private static func xmlEscape(_ s: String) -> String {
+        s.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    /// 新增 iNode 场景：加密密码写新 `<coid>.icnf` 并追加到 `locations.xml`，全程无需官方界面
+    static func addINodeConnection(name: String, gateway: String, user: String, password: String) -> (Bool, String) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty, cleanName.count <= 40,
+              cleanName.rangeOfCharacter(from: CharacterSet(charactersIn: "<>\n\r")) == nil else {
+            return (false, "场景名称不能为空，且不能包含 < > 或换行")
+        }
+        let scenes = loadINodeScenes()
+        if scenes.contains(where: { $0.name == cleanName }) {
+            return (false, "已存在同名 iNode 场景：\(cleanName)")
+        }
+        guard let (host, port) = UniCoreManager.parseGateway(gateway, defaultPort: 10444) else {
+            return (false, "网关地址格式不正确（示例：1.2.3.4:10444）")
+        }
+        let cleanUser = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty, cleanUser.count <= 100,
+              cleanUser.rangeOfCharacter(from: CharacterSet.newlines) == nil else {
+            return (false, "用户名不能为空")
+        }
+        let pwBytes = Array(password.utf8)
+        guard !pwBytes.isEmpty, pwBytes.count < 120, !password.contains("\n"), !password.contains("\r"), !password.contains("\0") else {
+            return (false, "密码不能为空、不超过 120 个英文字节，且不能包含换行")
+        }
+        guard FileManager.default.isWritableFile(atPath: inodeClientFiles + "/7000") else {
+            return (false, "无权限写入 iNode 配置目录，请确认 iNode 已安装")
+        }
+        guard let enc = encryptINodePassword(pwBytes) else {
+            return (false, "调用 iNode 厂家加密库失败（libiNodeUtility.dylib utl_encrpt）")
+        }
+
+        let used = scenes.compactMap { Int($0.coid) }
+        var newCoid = max(7000, used.max() ?? 7000) + 1
+        while FileManager.default.fileExists(atPath: inodeClientFiles + "/7000/\(newCoid).icnf") { newCoid += 1 }
+
+        let remoteIP = inodeRemoteIPInt(host)
+        let isLiteralIP = { var a = in_addr(); return inet_pton(AF_INET, host, &a) == 1 }()
+        let strHost = isLiteralIP ? "" : host
+        let kv: [(String, String)] = [
+            ("CONNECT_NAME", cleanName),
+            ("COIDENT", String(newCoid)),
+            ("USER_NAME", cleanUser),
+            ("SAVE_USERNAME", "1"),
+            ("PASSWORD", enc),
+            ("SAVE_PASSWORD", "1"),
+            ("MSGAUTH", "0"),
+            ("RSA", "0"),
+            ("AUTO_AUTHEN", "0"),
+            ("ONLINE_STATUS", "0"),
+            ("CHOOSECERT", "0"),
+            ("REAUTHTIMES", "3"),
+            ("REAUTHINTERVAL", "5"),
+            ("AUTHTYPE", "15"),
+            ("AUTHNAME", "RADIUS"),
+            ("REMOTEIP", String(remoteIP)),
+            ("REMOTEPOTR", String(port)),
+            ("DOMAINID", "-1"),
+            ("DOMAINNAME", ""),
+            ("AUTHMODE", "0"),
+            ("STRREMOTEIP", "\(host):\(port)"),
+            ("STRREMOTEHOST", strHost),
+            ("VERIFYSERVER", "0"),
+            ("TLS_VERSION", "1"),
+            ("CERT_TYPE", "0"),
+            ("ROOTFILE", ""),
+            ("CLIENTFILE", ""),
+            ("CLIENTCERTPWD", "c+PckpVimj0="),
+            ("NEED_RESUME_CONN", "0"),
+        ]
+        // 与官方 .icnf 格式保持一致（行尾 \t\n）
+        let icnfText = kv.map { "\($0.0)=\($0.1)\t\n" }.joined()
+        let icnfPath = inodeClientFiles + "/7000/\(newCoid).icnf"
+        guard let originalXml = readText(inodeLocations), originalXml.contains("</locations>") else {
+            return (false, "读取 iNode locations.xml 失败")
+        }
+        do {
+            try icnfText.write(toFile: icnfPath, atomically: false, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o666], ofItemAtPath: icnfPath)
+            let entry = """
+                        <location>
+                            <name>\(xmlEscape(cleanName))</name>
+                            <connections>
+                                <connection>
+                                    <proto>7000</proto>
+                                    <coident>\(newCoid)</coident>
+                                </connection>
+                            </connections>
+                        </location>
+
+            """
+            let newXml = originalXml.replacingOccurrences(of: "</locations>", with: entry + "        </locations>")
+            try newXml.write(toFile: inodeLocations, atomically: true, encoding: .utf8)
+        } catch {
+            try? FileManager.default.removeItem(atPath: icnfPath)
+            return (false, "写入 iNode 配置失败：\(error.localizedDescription)")
+        }
+
+        if loadINodeScenes().contains(where: { $0.coid == String(newCoid) }) {
+            return (true, "已新增 iNode 场景「\(cleanName)」（编号 \(newCoid)，网关 \(host):\(port)），可直接点击连接")
+        }
+        try? FileManager.default.removeItem(atPath: icnfPath)
+        try? originalXml.write(toFile: inodeLocations, atomically: true, encoding: .utf8)
+        return (false, "新增后未在场景列表中读到该项目，已回滚")
+    }
+
+    static func addUniConnection(name: String, gateway: String, user: String, password: String) -> (Bool, String) {
+        do {
+            let s = try UniCoreManager.shared.addSession(name: name, gateway: gateway, user: user, password: password)
+            return (true, "已新增 UniVPN 项目「\(s.displayName)」（账号 \(s.user)，网关 \(s.lastAddr)）")
+        } catch {
+            return (false, error.localizedDescription)
+        }
+    }
+
     // MARK: UniVPN 配置与状态
 
     struct Sysconfig {
