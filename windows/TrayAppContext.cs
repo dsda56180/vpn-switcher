@@ -106,7 +106,7 @@ public class TrayAppContext : ApplicationContext
 
         var u = _mgr.GetUniStatus();
         var i = UniVpnManager.GetINodeStatus();
-        _tray.Icon = u.connected ? _iconOk : _iconIdle;
+        _tray.Icon = (u.connected || i.connected) ? _iconOk : _iconIdle;
         string tip = "VPN 切换器 | " + (u.connected ? "UniVPN 已连接" : "UniVPN 未连接") + " | " + (i.connected ? "iNode 在线" : "iNode 离线");
         _tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
 
@@ -144,16 +144,53 @@ public class TrayAppContext : ApplicationContext
         _menu.Items.Add(discItem);
 
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add(new ToolStripLabel("iNode（可与 UniVPN 同时在线）：") { Enabled = false });
-        string inoExe = UniVpnManager.FindINodeClientExe();
-        var inoItem = new ToolStripMenuItem(inoExe.Length > 0 ? "打开 iNode 客户端" : "打开 iNode 客户端（未找到官方程序）") { Enabled = !_busy };
-        inoItem.Click += (s, e) =>
+        _menu.Items.Add(new ToolStripLabel("iNode（无界面内核直控，可与 UniVPN 同时在线）：") { Enabled = false });
+        try
         {
-            string exe = UniVpnManager.FindINodeClientExe();
-            if (exe.Length > 0) { try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true }); } catch (Exception ex) { ShowBalloon("打开失败", ex.Message); } }
-            else ShowBalloon("提示", "未在本机找到 iNode Client.exe；iNode 后台服务未受影响。");
-        };
-        _menu.Items.Add(inoItem);
+            var inoScenes = INodeKernel.ListScenes();
+            string lastIno = INodeKernel.GetLastScene();
+            if (inoScenes.Count == 0)
+            {
+                _menu.Items.Add(new ToolStripMenuItem("（暂无 iNode 场景，点击下方“新增 iNode 场景…”添加）") { Enabled = false });
+            }
+            foreach (var s in inoScenes)
+            {
+                bool activeIno = i.connected && (string.Equals(lastIno, s.SceneName, StringComparison.OrdinalIgnoreCase) ||
+                    (string.IsNullOrEmpty(lastIno) && inoScenes.Count == 1));
+                string label = (activeIno ? "✔ " : "   ") + s.SceneName + (activeIno ? "（点击断开）" : string.IsNullOrEmpty(s.Gateway) ? "" : $"  [{s.Gateway}]");
+                var item = new ToolStripMenuItem(label) { Enabled = !_busy };
+                string selIno = s.SceneName;
+                bool isInoActive = activeIno;
+                item.Click += (s, e) =>
+                {
+                    if (isInoActive) DoINodeDisconnect();
+                    else DoINodeConnect(selIno);
+                };
+                _menu.Items.Add(item);
+            }
+
+            var discIno = new ToolStripMenuItem("断开 iNode") { Enabled = !_busy && i.connected };
+            discIno.Click += (s, e) => DoINodeDisconnect();
+            _menu.Items.Add(discIno);
+        }
+        catch (Exception ex)
+        {
+            _menu.Items.Add(new ToolStripMenuItem("读取 iNode 场景异常：" + ex.Message) { Enabled = false });
+        }
+        string inoExe = UniVpnManager.FindINodeClientExe();
+        if (inoExe.Length > 0)
+        {
+            var openOfficial = new ToolStripMenuItem("打开官方 iNode 界面（可选）") { Enabled = !_busy };
+            openOfficial.Click += (s, e) =>
+            {
+                try { Process.Start(new ProcessStartInfo(inoExe) { UseShellExecute = true }); } catch (Exception ex) { ShowBalloon("打开失败", ex.Message); }
+            };
+            _menu.Items.Add(openOfficial);
+        }
+
+        var setupKernels = new ToolStripMenuItem("安装/修复内核服务与驱动（一次 UAC）…") { Enabled = !_busy };
+        setupKernels.Click += (s, e) => DoSetupKernels();
+        _menu.Items.Add(setupKernels);
 
         _menu.Items.Add(new ToolStripSeparator());
         var refreshItem = new ToolStripMenuItem("刷新配置列表") { Enabled = !_busy };
@@ -211,7 +248,7 @@ public class TrayAppContext : ApplicationContext
 
     public Task<string> DoConnectAsync(string selector)
     {
-        var tcs = new TaskCompletionSource<string>();
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (_busy) { tcs.SetResult("ERR: 正在执行另一个连接操作，请稍后再试"); return tcs.Task; }
         _busy = true;
         _lastNotice = "正在连接 " + selector + "…";
@@ -253,7 +290,7 @@ public class TrayAppContext : ApplicationContext
 
     public Task<string> AddConnectionAsync(string kind, string name, string gateway, string user, string password)
     {
-        var tcs = new TaskCompletionSource<string>();
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (_busy)
         {
             tcs.SetResult("ERR: 正在执行另一个连接操作，请稍后再试");
@@ -291,6 +328,56 @@ public class TrayAppContext : ApplicationContext
         return tcs.Task;
     }
 
+    public void DoINodeConnect(string sceneName)
+    {
+        if (_busy) return;
+        _busy = true;
+        _lastNotice = "正在连接 iNode " + sceneName + "…";
+        RefreshMenu();
+        Task.Run(() =>
+        {
+            string result;
+            try { result = INodeKernel.Connect(sceneName, line => { _lastNotice = line; }); }
+            catch (Exception ex) { result = "iNode 连接异常：" + ex.Message; }
+            _lastNotice = result;
+            _busy = false;
+            UiInvoke(() =>
+            {
+                RefreshMenuInternal();
+                ShowBalloon(result.StartsWith("已连接") ? "iNode 已连接" : "iNode 提示", result);
+            });
+        });
+    }
+
+    public void DoINodeDisconnect()
+    {
+        if (_busy) return;
+        _busy = true;
+        RefreshMenu();
+        Task.Run(() =>
+        {
+            string res = INodeKernel.Disconnect(line => { _lastNotice = line; });
+            _lastNotice = res;
+            _busy = false;
+            UiInvoke(() => { RefreshMenuInternal(); ShowBalloon("iNode", res); });
+        });
+    }
+
+    public void DoSetupKernels()
+    {
+        if (_busy) return;
+        _busy = true;
+        _lastNotice = "正在安装/修复内核服务…";
+        RefreshMenu();
+        Task.Run(() =>
+        {
+            var r = KernelSetup.EnsureReady("all", line => { _lastNotice = line; });
+            _lastNotice = r.msg;
+            _busy = false;
+            UiInvoke(() => { RefreshMenuInternal(); ShowBalloon("内核初始化", r.ok ? "UniVPN 与 iNode 内核服务/驱动已就绪" : r.msg); });
+        });
+    }
+
     public void DoDisconnect()
     {
         if (_busy) return;
@@ -307,7 +394,7 @@ public class TrayAppContext : ApplicationContext
 
     public Task<string> DoDisconnectAsync()
     {
-        var tcs = new TaskCompletionSource<string>();
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         Task.Run(() =>
         {
             try { string res = _mgr.Disconnect(); _lastNotice = res; tcs.SetResult("OK: " + res); }
@@ -421,10 +508,35 @@ public class TrayAppContext : ApplicationContext
             {
                 var u = _mgr.GetUniStatus();
                 var i = UniVpnManager.GetINodeStatus();
-                return "OK: " + u.desc + " | " + i.desc + (string.IsNullOrEmpty(_mgr.BusyText) ? "" : $" | {_mgr.BusyText}");
+                return "OK: " + u.desc + " | " + i.desc + (string.IsNullOrEmpty(_mgr.BusyText) ? "" : $" | {_mgr.BusyText}") + " | " + _lastNotice;
             }
             if (cmd.StartsWith("CONNECT ", StringComparison.OrdinalIgnoreCase))
                 return await DoConnectAsync(cmd.Substring(8).Trim().Trim('"'));
+            if (cmd.StartsWith("DISCONNECT_INODE", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_busy) return "ERR: 正在执行另一个操作，请稍后再试";
+                _busy = true; _lastNotice = "正在断开 iNode…"; RefreshMenu();
+                try
+                {
+                    string r = await Task.Run(() => INodeKernel.Disconnect());
+                    _lastNotice = r;
+                    return (r.StartsWith("已断开") ? "OK: " : "ERR: ") + r;
+                }
+                finally { _busy = false; RefreshMenu(); }
+            }
+            if (cmd.StartsWith("CONNECT_INODE ", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_busy) return "ERR: 正在执行另一个操作，请稍后再试";
+                string scene = cmd.Substring("CONNECT_INODE".Length).Trim().Trim('"');
+                _busy = true; _lastNotice = "正在连接 iNode " + scene + "…"; RefreshMenu();
+                try
+                {
+                    string r = await Task.Run(() => INodeKernel.Connect(scene, l => _lastNotice = l));
+                    _lastNotice = r;
+                    return (r.StartsWith("已连接") ? "OK: " : "ERR: ") + r;
+                }
+                finally { _busy = false; RefreshMenu(); }
+            }
             if (cmd.StartsWith("DISCONNECT", StringComparison.OrdinalIgnoreCase))
                 return await DoDisconnectAsync();
             if (cmd.StartsWith("ADD_CONN ", StringComparison.OrdinalIgnoreCase))

@@ -9,6 +9,7 @@ using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Xml;
 
 namespace VPNSwitcher;
@@ -90,17 +91,9 @@ public static class INodeConnectionAdder
 {
     public static string FindINodeDir()
     {
-        string[] candidates =
-        {
-            @"C:\Program Files (x86)\iNode\iNode Client",
-            @"C:\Program Files\iNode\iNode Client"
-        };
-        foreach (string c in candidates)
-        {
-            if (File.Exists(Path.Combine(c, "inode_utility.dll")) &&
-                File.Exists(Path.Combine(c, "Data", "locations.xml")))
-                return c;
-        }
+        string dir = INodeKernel.ResolveINodeDir();
+        if (!string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, "Data", "locations.xml")))
+            return dir;
         return "";
     }
 
@@ -147,7 +140,16 @@ public static class INodeConnectionAdder
         try
         {
             string inoDir = FindINodeDir();
-            if (string.IsNullOrEmpty(inoDir)) return (false, "本机未找到 iNode 客户端配置目录（需已安装 iNode）");
+            if (string.IsNullOrEmpty(inoDir) || !KernelSetup.ServiceExists(KernelSetup.INodeServiceName) || !KernelSetup.TaskRunnerValid(KernelSetup.INodeTaskName, Path.Combine(KernelSetup.DefaultRunnerDir, "job.ps1")))
+            {
+                var r = INodeKernel.EnsureINodeReady();
+                if (!r.ok) return (false, r.msg);
+                inoDir = r.msg;
+            }
+            if (!File.Exists(Path.Combine(inoDir, "Data", "locations.xml")))
+            {
+                KernelSetup.EnsureMainCfgPaths(inoDir);
+            }
             string cleanName = (name ?? "").Trim();
             if (string.IsNullOrEmpty(cleanName) || cleanName.Length > 40 || cleanName.IndexOfAny(new[] { '<', '>', '\n', '\r' }) >= 0)
                 return (false, "场景名称不能为空，且不能包含 < > 或换行");
@@ -214,6 +216,34 @@ public static class INodeConnectionAdder
         }
     }
 
+    private static void UpdateConnCfg(string dataDir, string newFileName)
+    {
+        string p = Path.Combine(dataDir, "conn_cfg.ini");
+        string txt = File.Exists(p) ? File.ReadAllText(p, Encoding.Default) : "[7000]\r\nCfgSum=0\r\n[1100]\r\nCfgSum=0\r\n";
+        if (txt.Contains(newFileName)) return;
+
+        int mStart = txt.IndexOf("[7000]", StringComparison.Ordinal);
+        int nextSection = mStart >= 0 ? txt.IndexOf("\n[", mStart + 6) : -1;
+        string section = mStart >= 0 ? txt.Substring(mStart, (nextSection > 0 ? nextSection : txt.Length) - mStart) : "";
+
+        var items = Regex.Matches(section, @"CfgItem\.\d+\s*=\s*([^\r\n]+)")
+            .Cast<Match>().Select(m => m.Groups[1].Value.Trim()).ToList();
+        if (!items.Contains(newFileName)) items.Add(newFileName);
+
+        var sb = new StringBuilder();
+        sb.Append("[7000]\r\nCfgSum=" + items.Count + "\r\n");
+        for (int i = 0; i < items.Count; i++) sb.Append($"CfgItem.{i}={items[i]}\r\n");
+
+        if (mStart >= 0)
+        {
+            string tail = nextSection > 0 ? txt.Substring(nextSection + 1) : "";
+            txt = txt.Substring(0, mStart) + sb.ToString() + (tail.Length > 0 ? (tail.StartsWith("[") ? "" : "\r\n") + tail : "");
+        }
+        else txt = sb.ToString() + "\r\n" + txt.TrimStart('\r', '\n');
+
+        File.WriteAllText(p, txt, Encoding.GetEncoding(936));
+    }
+
     /// <summary>在提权子进程中执行，返回 OK: 或 ERR: 文本；同时由调用方包装为结果 JSON</summary>
     public static string PerformElevatedWrite(string reqPath)
     {
@@ -231,7 +261,10 @@ public static class INodeConnectionAdder
 
             string dataDir = Path.Combine(inoDir, "Data");
             string cfgDir = Path.Combine(dataDir, "7000");
+            Directory.CreateDirectory(cfgDir);
             string locPath = Path.Combine(dataDir, "locations.xml");
+            if (!File.Exists(locPath))
+                File.WriteAllText(locPath, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<locations>\r\n  <currlocation></currlocation>\r\n</locations>\r\n", new UTF8Encoding(false));
             string origLoc = File.ReadAllText(locPath, Encoding.UTF8);
 
             // 分配 cfg 文件序号（1cfg.xml、2cfg.xml…）与 coIdent（7003…）
@@ -335,11 +368,13 @@ public static class INodeConnectionAdder
             int idx = origLoc.LastIndexOf("</locations>", StringComparison.Ordinal);
             if (idx < 0) return "ERR: locations.xml 格式异常（缺少 </locations>）";
             string newLoc = origLoc.Substring(0, idx) + locEntry;
+            newLoc = Regex.Replace(newLoc, @"<currlocation>[\s\S]*?</currlocation>", "<currlocation>" + xmlEsc(cleanName) + "</currlocation>");
 
             try
             {
                 File.WriteAllText(cfgPath, cfgXml, new UTF8Encoding(false));
                 File.WriteAllText(locPath, newLoc, new UTF8Encoding(false));
+                UpdateConnCfg(dataDir, newIdx + "cfg.xml");
             }
             catch
             {
@@ -353,7 +388,20 @@ public static class INodeConnectionAdder
             if (!verify.Contains("<connection>" + coIdent + "</connection>"))
                 return "ERR: 写入后未在 locations.xml 中读到新场景";
 
-            string msg = $"已新增 iNode 场景「{cleanName}」（编号 {coIdent}，网关 {host}:{port}）。Windows 下可打开 iNode 客户端选择该场景连接。";
+            // iNode 未连接时重启后台内核服务以立即加载新场景（不影响 UniVPN）
+            try
+            {
+                if (!UniVpnManager.GetINodeStatus().connected && KernelSetup.ServiceExists(KernelSetup.INodeServiceName))
+                {
+                    KernelSetup.RunTool("sc.exe", new[] { "stop", KernelSetup.INodeServiceName }, 15000, out _);
+                    Thread.Sleep(3500);
+                    KernelSetup.RunTool("sc.exe", new[] { "start", KernelSetup.INodeServiceName }, 20000, out _);
+                    for (int i = 0; i < 15 && System.Diagnostics.Process.GetProcessesByName("iNodeCmn").Length == 0; i++) Thread.Sleep(1000);
+                }
+            }
+            catch { }
+
+            string msg = $"已新增 iNode 场景「{cleanName}」（编号 {coIdent}，网关 {host}:{port}）。可直接在托盘菜单点击该场景无界面连接，无需打开官方 iNode 界面。";
             return "OK:" + msg;
         }
         catch (Exception ex)

@@ -37,7 +37,13 @@ static class Program
             return ok ? 0 : 1;
         }
 
-        string[] cliFlags = { "--cli", "--list", "--status", "--connect", "--disconnect", "--add-uni", "--add-inode", "--help", "-h" };
+        if (args.Length >= 3 && args[0] == "--elevated-setup-kernels")
+        {
+            var res = KernelSetup.RunElevatedPayload(args[1], args[2]);
+            return res.Ok ? 0 : 1;
+        }
+
+        string[] cliFlags = { "--cli", "--list", "--status", "--connect", "--disconnect", "--add-uni", "--add-inode", "--inode-list", "--inode-connect", "--inode-disconnect", "--setup-kernels", "--help", "-h" };
         if (args.Length > 0 && Array.IndexOf(cliFlags, args[0]) >= 0)
         {
             return CliRunner.Run(args);

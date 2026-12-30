@@ -81,15 +81,59 @@ static class CliRunner
                         return 2;
                     }
 
+                case "--inode-list":
+                    var inoScenes = INodeKernel.ListScenes();
+                    foreach (var s in inoScenes) Console.WriteLine($"{s.CoIdent}\t{s.SceneName}\t{s.UserName}\t{s.Gateway}");
+                    Console.WriteLine($"共 {inoScenes.Count} 个 iNode 场景");
+                    return 0;
+
+                case "--inode-connect":
+                    string inoSel = args.Length >= 2 ? args[1] : "";
+                    try
+                    {
+                        string rr = IpcClient.Send("CONNECT_INODE " + inoSel, 120000);
+                        Console.WriteLine(rr.StartsWith("OK:") ? rr.Substring(3).Trim() : rr);
+                        return rr.StartsWith("OK:") ? 0 : 2;
+                    }
+                    catch
+                    {
+                        string res = INodeKernel.Connect(inoSel, l => Console.WriteLine(l));
+                        Console.WriteLine(res);
+                        return res.StartsWith("已连接") ? 0 : 2;
+                    }
+
+                case "--inode-disconnect":
+                    try
+                    {
+                        string rr = IpcClient.Send("DISCONNECT_INODE", 60000);
+                        Console.WriteLine(rr.StartsWith("OK:") ? rr.Substring(3).Trim() : rr);
+                        return rr.StartsWith("OK:") ? 0 : 2;
+                    }
+                    catch
+                    {
+                        string res = INodeKernel.Disconnect(l => Console.WriteLine(l));
+                        Console.WriteLine(res);
+                        return res.StartsWith("已断开") ? 0 : 2;
+                    }
+
+                case "--setup-kernels":
+                    var sr = KernelSetup.EnsureReady("all", l => Console.WriteLine(l));
+                    Console.WriteLine(sr.msg);
+                    return sr.ok ? 0 : 2;
+
                 default:
                     Console.WriteLine("用法:");
-                    Console.WriteLine("  VPNSwitcher.exe --cli --list                  列出项目");
-                    Console.WriteLine("  VPNSwitcher.exe --connect <名称或序号>         连接/切换项目（自动拉起托盘）");
+                    Console.WriteLine("  VPNSwitcher.exe --cli --list                  列出 UniVPN 项目");
+                    Console.WriteLine("  VPNSwitcher.exe --connect <名称或序号>         连接/切换 UniVPN 项目");
                     Console.WriteLine("  VPNSwitcher.exe --disconnect                  断开 UniVPN");
+                    Console.WriteLine("  VPNSwitcher.exe --inode-list                  列出 iNode 场景");
+                    Console.WriteLine("  VPNSwitcher.exe --inode-connect <场景名>       无界面连接 iNode 场景");
+                    Console.WriteLine("  VPNSwitcher.exe --inode-disconnect            无界面断开 iNode");
                     Console.WriteLine("  VPNSwitcher.exe --status                      查看 UniVPN 与 iNode 状态");
+                    Console.WriteLine("  VPNSwitcher.exe --setup-kernels               一次 UAC 安装/修复双内核服务与驱动");
                     Console.WriteLine("  VPNSwitcher.exe --add-uni <名称> <网关> <账号> <密码|->   直接新增 UniVPN 项目");
-                    Console.WriteLine("  VPNSwitcher.exe --add-inode <名称> <网关> <账号> <密码|-> 直接新增 iNode 场景（会弹 UAC 授权）");
-                    Console.WriteLine("  VPNSwitcher.exe                              启动菜单栏托盘切换器");
+                    Console.WriteLine("  VPNSwitcher.exe --add-inode <名称> <网关> <账号> <密码|-> 直接新增 iNode 场景（弹 UAC）");
+                    Console.WriteLine("  VPNSwitcher.exe                              启动托盘切换器");
                     return sub == "--help" || sub == "-h" ? 0 : 1;
             }
         }

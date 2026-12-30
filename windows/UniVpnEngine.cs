@@ -353,13 +353,11 @@ public class UniVpnManager
         if (!File.Exists(Path.Combine(ip, "serviceclient", "UniVPNCS.exe")))
             throw new DirectoryNotFoundException($"找不到 UniVPN 内核文件，请将 kernel 目录放在程序同级目录：{ip}");
 
-        if (!ServiceExists("UniVPNService"))
+        if (!ServiceExists("UniVPNService") || !KernelSetup.HasTapAdapter())
         {
-            log("[UniVPN] 检测到尚未安装 UniVPN 内核服务，正在通过系统授权安装随包内核服务与驱动...");
-            string bat = Path.Combine(AppContext.BaseDirectory, "安装内核服务.bat");
-            if (File.Exists(bat)) RunElevatedBat(bat);
-            if (!ServiceExists("UniVPNService"))
-                throw new InvalidOperationException("内核服务安装未完成（需要管理员权限）");
+            log("[UniVPN] 内核服务或 TAP 网卡未就绪，正在请求一次管理员授权自动安装（无需执行脚本）…");
+            var r = KernelSetup.EnsureReady("uni", log);
+            if (!r.ok) throw new InvalidOperationException("内核服务安装未完成（需要管理员权限）：" + r.msg);
         }
         else if (!IsServiceRunning("UniVPNService"))
         {
@@ -368,8 +366,7 @@ public class UniVpnManager
             { p?.WaitForExit(8000); }
             if (!IsServiceRunning("UniVPNService"))
             {
-                string bat = Path.Combine(AppContext.BaseDirectory, "安装内核服务.bat");
-                if (File.Exists(bat)) RunElevatedBat(bat);
+                KernelSetup.EnsureReady("uni", log);
             }
             Thread.Sleep(1500);
         }

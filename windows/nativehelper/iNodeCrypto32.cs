@@ -21,6 +21,8 @@ internal static class Program
         try
         {
             string dir = args.Length > 0 ? args[0] : @"C:\Program Files (x86)\iNode\iNode Client";
+            try { Console.OutputEncoding = Encoding.UTF8; } catch { }
+            bool decMode = args.Length > 1 && args[1] == "dec";
             if (!File.Exists(Path.Combine(dir, "inode_utility.dll")))
             {
                 Console.WriteLine("ERR: 未找到 inode_utility.dll：" + dir);
@@ -28,7 +30,6 @@ internal static class Program
             }
             SetDllDirectory(dir);
             Directory.SetCurrentDirectory(dir);
-            
 
             string input;
             using (var ms = new MemoryStream())
@@ -40,6 +41,23 @@ internal static class Program
                 input = Encoding.UTF8.GetString(ms.ToArray());
             }
             while (input.EndsWith("\n") || input.EndsWith("\r")) input = input.Substring(0, input.Length - 1);
+
+            if (decMode)
+            {
+                if (input.Length == 0) { Console.WriteLine("ERR: 密文为空"); return 3; }
+                byte[] encBytes = Encoding.ASCII.GetBytes(input + "\0");
+                byte[] decOut = new byte[2048];
+                int decLen = 2048;
+                int rcD = utl_decrpt(decOut, ref decLen, encBytes, 0);
+                if (rcD != 0 || decLen < 0 || decLen > 2048)
+                {
+                    Console.WriteLine("ERR: utl_decrpt 返回 " + rcD);
+                    return 6;
+                }
+                string plainText = Encoding.GetEncoding(936).GetString(decOut, 0, decLen);
+                Console.WriteLine("DEC:" + plainText);
+                return 0;
+            }
             if (input.Length == 0) { Console.WriteLine("ERR: 密码为空"); return 3; }
 
             byte[] plain = Encoding.GetEncoding(936).GetBytes(input);
