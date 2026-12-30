@@ -341,6 +341,112 @@ enum VPNCore {
         return p
     }
 
+    // MARK: - iNode NPIPE 线程池护航 + 官方 UDP 登出通道
+
+    private static let inodePoolHelperDir = "/tmp/vpn-switcher-inode-rt"
+    private static let inodePoolHelperBin = "/tmp/vpn-switcher-inode-rt/iNodeTray"
+    private static let inodePoolHelperPidFile = "/tmp/vpn-switcher-inode-rt/helper.pid"
+
+    // 无界面模式下，厂家库会在连接/断开后向 NPIPE 线程池投递 EAD_AUTH_REQ（MsgType 21）。
+    // 其处理函数 procEadAuthReq 会循环 pgrep iNodeTray 直到官方 UI 进程出现（官方 UI 不开时最多占死全部 5 个工作线程，
+    // 导致后续所有 NPIPE 连接/断开消息无人处理）。这里用一个 0 CPU、约 300KB 内存的 sleep 副本（仅 comm 名匹配 pgrep）
+    // 让该循环立即退出，其后续 domain 超时（<=10s）与参数校验失败会自然返回，工作线程随之归还线程池。
+    // 只启动/终止本目录下自建的这个进程，绝不触碰真正的官方 iNodeTray 进程。
+    private static func isOurPoolHelper(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-p", String(pid), "-o", "comm="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        guard (try? p.run()) != nil else { return false }
+        p.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return out == inodePoolHelperBin
+    }
+
+    private static func spawnPoolUnblocker(seconds: Int) {
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: inodePoolHelperDir, withIntermediateDirectories: true)
+        if !fm.fileExists(atPath: inodePoolHelperBin) {
+            do {
+                try fm.copyItem(atPath: "/bin/sleep", toPath: inodePoolHelperBin)
+            } catch { return }
+        }
+        chmod(inodePoolHelperBin, 0o755)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: inodePoolHelperBin)
+        p.arguments = [String(seconds)]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+            try? String(p.processIdentifier).write(toFile: inodePoolHelperPidFile, atomically: true, encoding: .utf8)
+        } catch {
+            log("启动 iNode NPIPE 线程池护航进程失败：\(error.localizedDescription)")
+        }
+    }
+
+    private static func ensureINodePoolUnblocker() {
+        if let s = try? String(contentsOfFile: inodePoolHelperPidFile, encoding: .utf8),
+           let pid = Int32(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+           kill(pid, 0) == 0, isOurPoolHelper(pid) {
+            return
+        }
+        spawnPoolUnblocker(seconds: 3600)
+    }
+
+    private static func stopINodePoolUnblocker() {
+        guard let s = try? String(contentsOfFile: inodePoolHelperPidFile, encoding: .utf8),
+              let pid = Int32(s.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        try? FileManager.default.removeItem(atPath: inodePoolHelperPidFile)
+        if isOurPoolHelper(pid) {
+            kill(pid, SIGTERM)
+        }
+    }
+
+    // 断开收尾后厂家库仍可能投递迟到的 EAD 消息：先保留护航 25 秒再让其自行退出，保证空闲时不留任何后台进程
+    private static func releasePoolUnblockerAfterDisconnect() {
+        stopINodePoolUnblocker()
+        spawnPoolUnblocker(seconds: 25)
+    }
+
+    // 官方 iNodecmd 登出协议：UDP 127.0.0.1:50001，12 字节头 MsgType=3（协议号 7000、Connect ID=内部连接 ID）。
+    // 由后台独立的 procMain 线程直接执行 CSslVpnMgr::stopConn，不经过会被 EAD 占满的 NPIPE 线程池。
+    // 注意内部连接 ID（connId）等于会话启动时的编号（可能是已删除场景的 700x），与当前磁盘上的 .icnf 场景号未必一致，
+    // 而后台只按内部 connId 精确匹配才执行 stopConn（不匹配时毫秒级直接返回，无副作用）。因此覆盖发送候选编号。
+    @discardableResult
+    private static func sendINodeUdpLogoff(coids: Set<Int>) -> Bool {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = UInt16(50001).bigEndian
+        dst.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        var anySent = false
+        for cid in coids.sorted() where cid >= 0 && cid <= 0xffff {
+            var pkt = [UInt8](repeating: 0, count: 12)
+            putU16BE(&pkt, 0, 7000)
+            putU16BE(&pkt, 2, UInt16(cid))
+            pkt[8] = 3
+            let sent = pkt.withUnsafeBytes { pb in
+                withUnsafePointer(to: &dst) { dp in
+                    dp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sp in
+                        sendto(fd, pb.baseAddress, pkt.count, 0, sp, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+            if sent == pkt.count { anySent = true }
+        }
+        return anySent
+    }
+
     /// 无界面原生连接/切换 iNode 场景（内核自动先断旧场景再连新场景）
     static func switchINode(to scene: INodeScene, scenes: [INodeScene]) -> Bool {
         guard FileManager.default.fileExists(atPath: inodeNpipePath) && processRunning("AuthenMngService") else {
@@ -349,6 +455,7 @@ enum VPNCore {
         }
         let st0 = iNodeStatus()
         if st0.connected && st0.coid == scene.coid {
+            ensureINodePoolUnblocker()
             log("iNode 已连接到 \(scene.name)")
             return true
         }
@@ -361,12 +468,14 @@ enum VPNCore {
             log("构造 iNode 认证负载失败")
             return false
         }
+        ensureINodePoolUnblocker()
         log("无界面发送 iNode 连接指令：\(scene.name)（coid=\(scene.coid)，无需启动官方窗口）")
         guard sendINodeNpipe(msgId: 5, payload: payload) else { return false }
 
         guard let cid = Int(scene.coid) else { return false }
         var sawActive = false
-        let deadline = Date().addingTimeInterval(30)
+        // 若此前 NPIPE 线程池已有被 EAD 等待占用的线程，需要等待线程池释放（约 10s）后再执行本连接，故放宽到 60s
+        let deadline = Date().addingTimeInterval(60)
         while Date() < deadline {
             usleep(500_000)
             if let v = inodeUdpState(coid: cid) {
@@ -386,43 +495,60 @@ enum VPNCore {
         return false
     }
 
-    /// 无界面断开 iNode 当前连接
+    /// 无界面断开 iNode 当前连接（UDP 官方登出通道，不受 NPIPE 线程池占用影响）
     static func disconnectINode() -> Bool {
         let scenes = loadINodeScenes()
-        let st = iNodeStatus()
-        if !st.connected {
-            // 确认没有处于连接中/断开中的场景
-            let busy = scenes.contains { s in Int(s.coid).flatMap { inodeUdpState(coid: $0) }.map { $0 != 1 } ?? false }
-            if !busy {
-                log("iNode 尚未连接")
-                return true
-            }
-        }
-        guard FileManager.default.fileExists(atPath: inodeNpipePath) && processRunning("AuthenMngService") else {
+        guard processRunning("AuthenMngService") else {
             log("iNode 后台服务未运行")
             return false
         }
-        log("无界面发送 iNode 断开指令…")
-        for s in scenes {
-            if let cid = Int32(s.coid) {
-                var p = [UInt8](repeating: 0, count: 16)
-                putI32LE(&p, 0, 3)  // innerType = 3（登出）
-                putI32LE(&p, 4, cid)
-                _ = sendINodeNpipe(msgId: 5, payload: p)
+        // UDP 状态查询按协议粒度返回在线状态：取场景状态做在线判断
+        func isOnline() -> Bool {
+            for s in scenes {
+                if let c = Int(s.coid), inodeUdpState(coid: c) == 2 { return true }
             }
+            return false
         }
+        if !isOnline() && !iNodeStatus().connected {
+            log("iNode 尚未连接")
+            releasePoolUnblockerAfterDisconnect()
+            return true
+        }
+
+        // 覆盖 7000...7025 内部连接编号区间以及所有已知场景编号
+        var candidates = Set(7000...7025)
+        for s in scenes { if let c = Int(s.coid) { candidates.insert(c) } }
+
+        // 断开期间保持护航进程存活，确保厂家 StopConn 触发的 EAD 收尾消息不会占死 NPIPE 线程
+        ensureINodePoolUnblocker()
+        log("无界面发送 iNode 断开指令…（官方登出通道）")
+
+        // 第一轮 UDP 登出
+        _ = sendINodeUdpLogoff(coids: candidates)
         let deadline = Date().addingTimeInterval(12)
         while Date() < deadline {
-            usleep(400_000)
-            if !iNodeStatus().connected {
-                let busy = scenes.contains { s in Int(s.coid).flatMap { inodeUdpState(coid: $0) }.map { $0 == 0 } ?? false }
-                if !busy {
-                    log("iNode 已断开")
-                    return true
-                }
+            usleep(500_000)
+            if !isOnline() && !iNodeStatus().connected {
+                releasePoolUnblockerAfterDisconnect()
+                log("iNode 已断开")
+                return true
             }
         }
-        return !iNodeStatus().connected
+
+        // 第二轮补发一次再确认 8 秒
+        _ = sendINodeUdpLogoff(coids: candidates)
+        let second = Date().addingTimeInterval(8)
+        while Date() < second {
+            usleep(500_000)
+            if !isOnline() && !iNodeStatus().connected {
+                releasePoolUnblockerAfterDisconnect()
+                log("iNode 已断开")
+                return true
+            }
+        }
+        let ok = !isOnline() && !iNodeStatus().connected
+        if ok { releasePoolUnblockerAfterDisconnect() }
+        return ok
     }
 
     // MARK: 在切换器中直接新增连接（iNode 场景 / UniVPN 项目）

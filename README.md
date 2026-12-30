@@ -89,6 +89,7 @@ read -s VPNPW && echo "$VPNPW" | vpnctl --add-uni 新项目A vpn.example.com:104
 - **Windows**：向本机 `UniVPNService`（`127.0.0.1:29190`）发送 S0 启动请求拿到 CS 监听端口，通过 S1/S2 通道发送本地 RPC（配置读取 `(9,6)` 用 GBK 编码的配置名、线路选择 `(1,18)`、登录 `(3,5)`、隧道启动 CNEM `(5,10)`、登出 `(3,8)`）。厂家 PromoteService 在拉起内核前会查找名为 `UniVPN.exe` 的用户进程复制其登录 token；切换器在程序目录 `.token-holder/` 下生成自身的一个无窗口副本承担该角色（断开/退出时自动回收），从而避免拉起官方界面，也保证 CS 以当前用户身份读取 `%APPDATA%\UniVPN` 下的配置。
 - **macOS**：厂家 `UniVPNPromoteService` + setuid root 的 `UniVPNCS` 抽离到 `/usr/local/libexec/univpn-core`，通过同样的本地 socket 协议驱动，菜单栏 App 常驻管理状态与互斥切换。
 - **Windows iNode 无界面**：厂家 `iNodeCmd.exe` 非管理员运行时会在 `Global\` 事件命名空间和 HKLM 注册表写入处因权限不足返回 `C1004`，因此在首次一次 UAC 时注册一个以当前用户最高权限运行的计划任务 `VPNSwitcherINodeRunner`。日常连接/断开时，切换器把请求参数（场景 `-s`、连接 `-c`、账号 `-u`、GBK 密码 Base64 `-p` 等）写成 JSON 投入本地队列目录，通过普通权限 `schtasks /Run` 触发后台脚本调用 `iNodeCmd` 并回读结果与 `result.ini`（每次执行前先清理旧 `result.ini` 避免误判），全程不弹 UAC、不启动官方界面。密码解密使用 32 位辅助进程加载厂家 `inode_utility.dll` 的 `utl_decrpt` 完成。
+- **macOS iNode 无界面**：连接走本地命名管道协议（`msgId=5`，下发 `_SslvpnUser` 认证结构体），解密 `.icnf` 中的 `PASSWORD` 使用厂家 `libiNodeUtility.dylib` 的 `utl_decrpt`。无界面模式下厂家库投递的 EAD 安全检查消息会因检测不到官方界面进程而长期占用 NPIPE 工作线程池，切换器在连接期间用一个极轻量的 `sleep` 副本进程（仅进程名匹配厂家检查条件、不加载任何界面、0 CPU，断开后数秒自动退出）让该检查快速跳过，保证线程池始终可用。断开则走厂家命令行工具使用的本地 UDP 控制通道（`127.0.0.1:50001` 登出消息），由后台独立线程直接停止隧道并按候选内部连接编号覆盖投递，即使内部连接编号与场景号不一致或管道队列繁忙也能稳定下线。
 
 ## 自行编译
 
