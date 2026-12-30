@@ -1,0 +1,376 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Pipes;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace VPNSwitcher;
+
+public class TrayAppContext : ApplicationContext
+{
+    private readonly NotifyIcon _tray;
+    private readonly ContextMenuStrip _menu;
+    private readonly UniVpnManager _mgr = new();
+    private readonly System.Windows.Forms.Timer _timer;
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Form _uiInvoker;
+    private Icon _iconOk, _iconIdle;
+    private volatile bool _menuOpen = false;
+    private volatile bool _busy = false;
+    private string _lastNotice = "就绪";
+
+    public TrayAppContext()
+    {
+        _uiInvoker = new Form { ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow };
+        _uiInvoker.CreateControl();
+
+        _iconOk = MakeDotIcon(Color.FromArgb(46, 204, 113));
+        _iconIdle = MakeDotIcon(Color.FromArgb(149, 165, 166));
+
+        _menu = new ContextMenuStrip();
+        _menu.Opening += (s, e) => { _menuOpen = true; RefreshMenuInternal(); };
+        _menu.Closed += (s, e) => { _menuOpen = false; };
+
+        _tray = new NotifyIcon
+        {
+            Icon = _iconIdle,
+            Text = "VPN 切换器",
+            ContextMenuStrip = _menu,
+            Visible = true
+        };
+        _tray.DoubleClick += (s, e) => ShowBalloon("VPN 切换器状态", StatusSummary());
+
+        RefreshMenuInternal();
+        _ = Task.Run(() => IpcServerLoop(_cts.Token));
+
+        _timer = new System.Windows.Forms.Timer { Interval = 5000 };
+        _timer.Tick += (s, e) => RefreshMenu();
+        _timer.Start();
+    }
+
+    private static Icon MakeDotIcon(Color color)
+    {
+        var bmp = new Bitmap(32, 32);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using var brush = new SolidBrush(color);
+            g.FillEllipse(brush, 2, 2, 28, 28);
+            using var pen = new Pen(Color.FromArgb(60, 60, 60), 1.5f);
+            g.DrawEllipse(pen, 2, 2, 28, 28);
+        }
+        IntPtr h = bmp.GetHicon();
+        Icon ico = (Icon)Icon.FromHandle(h).Clone();
+        DestroyIcon(h);
+        bmp.Dispose();
+        return ico;
+    }
+
+    [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr handle);
+
+    public void UiInvoke(Action a)
+    {
+        try
+        {
+            if (_uiInvoker.IsDisposed) return;
+            if (_uiInvoker.InvokeRequired) _uiInvoker.BeginInvoke(a);
+            else a();
+        }
+        catch { }
+    }
+
+    public string StatusSummary()
+    {
+        var u = _mgr.GetUniStatus();
+        var i = UniVpnManager.GetINodeStatus();
+        string s = _mgr.BusyText.Length > 0 ? $"状态：{_mgr.BusyText}\n" : "";
+        return s + u.desc + "\n" + i.desc + $"\n{_lastNotice}";
+    }
+
+    public void RefreshMenu()
+    {
+        if (_menuOpen) return;
+        UiInvoke(RefreshMenuInternal);
+    }
+
+    private void RefreshMenuInternal()
+    {
+        if (_menuOpen && _menu.Items.Count > 0) return;
+
+        var u = _mgr.GetUniStatus();
+        var i = UniVpnManager.GetINodeStatus();
+        _tray.Icon = u.connected ? _iconOk : _iconIdle;
+        string tip = "VPN 切换器 | " + (u.connected ? "UniVPN 已连接" : "UniVPN 未连接") + " | " + (i.connected ? "iNode 在线" : "iNode 离线");
+        _tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+
+        _menu.SuspendLayout();
+        _menu.Items.Clear();
+
+        _menu.Items.Add(new ToolStripLabel(u.desc + (string.IsNullOrEmpty(_mgr.BusyText) ? "" : $"  （{_mgr.BusyText}）")) { Enabled = false });
+        _menu.Items.Add(new ToolStripLabel(i.desc) { Enabled = false });
+        _menu.Items.Add(new ToolStripSeparator());
+
+        _menu.Items.Add(new ToolStripLabel("UniVPN 项目（无界面内核，同一时间仅一个项目在线）：") { Enabled = false });
+        var profiles = UniProfile.LoadProfiles();
+        if (profiles.Count == 0)
+        {
+            _menu.Items.Add(new ToolStripMenuItem("（未找到本地配置，请点击下方“导入配置备份”）") { Enabled = false });
+        }
+        foreach (var p in profiles)
+        {
+            bool active = _mgr.Session != null && !_mgr.Session.Closed &&
+                          _mgr.Session.ActiveProfile == p.ProfileName && _mgr.Session.ActiveUser == p.User;
+            string label = (active ? "✔ " : "   ") + p.DisplayName + (active ? "（点击断开）" : "");
+            var item = new ToolStripMenuItem(label) { Enabled = !_busy };
+            string sel = p.DisplayName;
+            bool isActive = active;
+            item.Click += (s, e) =>
+            {
+                if (isActive) DoDisconnect();
+                else DoConnect(sel);
+            };
+            _menu.Items.Add(item);
+        }
+
+        var discItem = new ToolStripMenuItem("断开 UniVPN") { Enabled = !_busy && u.connected };
+        discItem.Click += (s, e) => DoDisconnect();
+        _menu.Items.Add(discItem);
+
+        _menu.Items.Add(new ToolStripSeparator());
+        _menu.Items.Add(new ToolStripLabel("iNode（可与 UniVPN 同时在线）：") { Enabled = false });
+        string inoExe = UniVpnManager.FindINodeClientExe();
+        var inoItem = new ToolStripMenuItem(inoExe.Length > 0 ? "打开 iNode 客户端" : "打开 iNode 客户端（未找到官方程序）") { Enabled = !_busy };
+        inoItem.Click += (s, e) =>
+        {
+            string exe = UniVpnManager.FindINodeClientExe();
+            if (exe.Length > 0) { try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true }); } catch (Exception ex) { ShowBalloon("打开失败", ex.Message); } }
+            else ShowBalloon("提示", "未在本机找到 iNode Client.exe；iNode 后台服务未受影响。");
+        };
+        _menu.Items.Add(inoItem);
+
+        _menu.Items.Add(new ToolStripSeparator());
+        var refreshItem = new ToolStripMenuItem("刷新配置列表") { Enabled = !_busy };
+        refreshItem.Click += (s, e) => { RefreshMenu(); ShowBalloon("刷新完成", StatusSummary()); };
+        _menu.Items.Add(refreshItem);
+
+        var exportItem = new ToolStripMenuItem("导出 UniVPN 配置备份…") { Enabled = !_busy };
+        exportItem.Click += (s, e) => ExportBackup();
+        _menu.Items.Add(exportItem);
+
+        var importItem = new ToolStripMenuItem("导入 UniVPN 配置备份…") { Enabled = !_busy };
+        importItem.Click += (s, e) => ImportBackup();
+        _menu.Items.Add(importItem);
+
+        var autoItem = new ToolStripMenuItem("开机自动启动") { Checked = IsAutoStartEnabled() };
+        autoItem.Click += (s, e) => ToggleAutoStart(autoItem.Checked = !autoItem.Checked);
+        _menu.Items.Add(autoItem);
+
+        var exitItem = new ToolStripMenuItem("退出（断开 UniVPN 并清理后台）");
+        exitItem.Click += (s, e) => ExitApp();
+        _menu.Items.Add(exitItem);
+
+        _menu.ResumeLayout();
+    }
+
+    public void DoConnect(string selector)
+    {
+        if (_busy) return;
+        _busy = true;
+        _lastNotice = "正在连接…";
+        RefreshMenu();
+        Task.Run(() =>
+        {
+            string result;
+            try { result = _mgr.Connect(selector, line => { _lastNotice = line; }); }
+            catch (Exception ex) { result = "连接失败：" + ex.Message; }
+            _lastNotice = result;
+            _busy = false;
+            UiInvoke(() =>
+            {
+                RefreshMenuInternal();
+                bool ok = result.StartsWith("已");
+                ShowBalloon(ok ? "UniVPN 连接/切换成功" : "UniVPN 提示", result);
+            });
+        });
+    }
+
+    public Task<string> DoConnectAsync(string selector)
+    {
+        var tcs = new TaskCompletionSource<string>();
+        if (_busy) { tcs.SetResult("ERR: 正在执行另一个连接操作，请稍后再试"); return tcs.Task; }
+        _busy = true;
+        _lastNotice = "正在连接 " + selector + "…";
+        RefreshMenu();
+        Task.Run(() =>
+        {
+            try
+            {
+                string result = _mgr.Connect(selector, line => { _lastNotice = line; });
+                _lastNotice = result;
+                bool ok = result.StartsWith("已");
+                tcs.SetResult((ok ? "OK: " : "ERR: ") + result);
+            }
+            catch (Exception ex) { tcs.SetResult("ERR: " + ex.Message); }
+            finally
+            {
+                _busy = false;
+                UiInvoke(RefreshMenuInternal);
+            }
+        });
+        return tcs.Task;
+    }
+
+    public void DoDisconnect()
+    {
+        if (_busy) return;
+        _busy = true;
+        RefreshMenu();
+        Task.Run(() =>
+        {
+            string res = _mgr.Disconnect();
+            _lastNotice = res;
+            _busy = false;
+            UiInvoke(() => { RefreshMenuInternal(); ShowBalloon("UniVPN", res); });
+        });
+    }
+
+    public Task<string> DoDisconnectAsync()
+    {
+        var tcs = new TaskCompletionSource<string>();
+        Task.Run(() =>
+        {
+            try { string res = _mgr.Disconnect(); _lastNotice = res; tcs.SetResult("OK: " + res); }
+            catch (Exception ex) { tcs.SetResult("ERR: " + ex.Message); }
+            finally { UiInvoke(RefreshMenuInternal); }
+        });
+        return tcs.Task;
+    }
+
+    private void ShowBalloon(string title, string text)
+    {
+        try
+        {
+            string safe = text.Length > 250 ? text.Substring(0, 250) : text;
+            _tray.BalloonTipTitle = title;
+            _tray.BalloonTipText = safe;
+            _tray.ShowBalloonTip(4000);
+        }
+        catch { }
+    }
+
+    private void ExportBackup()
+    {
+        using var dlg = new SaveFileDialog { Filter = "UniVPN 配置备份 (*.zip)|*.zip", FileName = $"UniVPN配置备份_{DateTime.Now:yyyyMMdd}.zip" };
+        if (dlg.ShowDialog() == DialogResult.OK)
+        {
+            try { UniProfile.ExportBackupZip(dlg.FileName); ShowBalloon("导出成功", dlg.FileName); }
+            catch (Exception ex) { ShowBalloon("导出失败", ex.Message); }
+        }
+    }
+
+    private void ImportBackup()
+    {
+        using var dlg = new OpenFileDialog { Filter = "UniVPN 配置备份 (*.zip)|*.zip" };
+        if (dlg.ShowDialog() == DialogResult.OK)
+        {
+            try { UniProfile.ImportBackupZip(dlg.FileName); ShowBalloon("导入成功", "原配置已自动备份，列表已刷新。"); RefreshMenu(); }
+            catch (Exception ex) { ShowBalloon("导入失败", ex.Message); }
+        }
+    }
+
+    private static string RunKeyPath => @"Software\Microsoft\Windows\CurrentVersion\Run";
+
+    public static bool IsAutoStartEnabled()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false);
+        return key?.GetValue("VPNSwitcher") != null;
+    }
+
+    private void ToggleAutoStart(bool enable)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(RunKeyPath, true);
+            if (enable) key.SetValue("VPNSwitcher", $"\"{Environment.ProcessPath}\"");
+            else key.DeleteValue("VPNSwitcher", false);
+        }
+        catch { }
+    }
+
+    public void ExitApp()
+    {
+        _cts.Cancel();
+        _timer?.Stop();
+        _mgr.CleanupOnExit();
+        _tray.Visible = false;
+        _tray.Dispose();
+        _iconOk?.Dispose(); _iconIdle?.Dispose();
+        if (!_uiInvoker.IsDisposed) _uiInvoker.Dispose();
+        ExitThread();
+    }
+
+    private async Task IpcServerLoop(CancellationToken token)
+    {
+        Trace.Write("IpcServerLoop started");
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                using var server = new NamedPipeServerStream(Program.PipeName, PipeDirection.InOut, 4, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                await server.WaitForConnectionAsync(token);
+                Trace.Write("Server accepted connection");
+                using var ms = new MemoryStream();
+                byte[] one = new byte[1];
+                while (true)
+                {
+                    int r = await server.ReadAsync(one, 0, 1, token);
+                    if (r <= 0) break;
+                    if (one[0] == (byte)'\n') break;
+                    ms.WriteByte(one[0]);
+                }
+                string cmd = Encoding.UTF8.GetString(ms.ToArray()).TrimStart('\uFEFF').Trim();
+                Trace.Write("Server read cmd: " + cmd);
+                string response = await HandleCommandAsync(cmd);
+                Trace.Write("Server response: " + response);
+                byte[] outB = new UTF8Encoding(false).GetBytes(response);
+                await server.WriteAsync(outB, 0, outB.Length, token);
+                await server.FlushAsync(token);
+                try { server.Close(); } catch { }
+                Trace.Write("Server pipe closed");
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex) { Trace.Write("Pipe loop err: " + ex.Message); await Task.Delay(300); }        }
+    }
+
+    public async Task<string> HandleCommandAsync(string cmd)
+    {
+        try
+        {
+            if (cmd == "STATUS")
+            {
+                var u = _mgr.GetUniStatus();
+                var i = UniVpnManager.GetINodeStatus();
+                return "OK: " + u.desc + " | " + i.desc + (string.IsNullOrEmpty(_mgr.BusyText) ? "" : $" | {_mgr.BusyText}");
+            }
+            if (cmd.StartsWith("CONNECT ", StringComparison.OrdinalIgnoreCase))
+                return await DoConnectAsync(cmd.Substring(8).Trim().Trim('"'));
+            if (cmd.StartsWith("DISCONNECT", StringComparison.OrdinalIgnoreCase))
+                return await DoDisconnectAsync();
+            return "ERR: 未知命令";
+        }
+        catch (Exception ex) { return "ERR: " + ex.Message; }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { try { ExitApp(); } catch { } }
+        base.Dispose(disposing);
+    }
+}

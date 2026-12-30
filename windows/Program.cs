@@ -1,0 +1,76 @@
+using System;
+using System.IO;
+using System.IO.Pipes;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+
+namespace VPNSwitcher;
+
+static class Trace
+{
+    public static void Write(string msg) { }
+}
+
+static class Program
+{
+    public const string PipeName = "VPNSwitcher_Tray_Ipc_v1";
+    public const string MutexName = @"Global\VPNSwitcher_Tray_SingleInstance_v1";
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
+        if (args.Length > 0 && args[0] == "--token-holder")
+        {
+            while (true) { Thread.Sleep(60000); }
+        }
+
+        string[] cliFlags = { "--cli", "--list", "--status", "--connect", "--disconnect", "--help", "-h" };
+        if (args.Length > 0 && Array.IndexOf(cliFlags, args[0]) >= 0)
+        {
+            return CliRunner.Run(args);
+        }
+
+        bool createdNew;
+        using var mutex = new Mutex(true, MutexName, out createdNew);
+        if (!createdNew) return 0;
+
+        ApplicationConfiguration.Initialize();
+        Application.Run(new TrayAppContext());
+        return 0;
+    }
+}
+
+static class IpcClient
+{
+    public static string Send(string cmd, int timeoutMs = 240000)
+    {
+        using var client = new NamedPipeClientStream(".", Program.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+        client.Connect(2000);
+        byte[] bytes = new UTF8Encoding(false).GetBytes(cmd + "\n");
+        client.Write(bytes, 0, bytes.Length);
+        client.Flush();
+
+        using var ms = new MemoryStream();
+        byte[] buf = new byte[4096];
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            int remain = timeoutMs - (int)sw.ElapsedMilliseconds;
+            if (remain <= 0) break;
+            var task = client.ReadAsync(buf, 0, buf.Length);
+            int waitMs = ms.Length > 0 ? Math.Min(remain, 2000) : remain;
+            if (Task.WhenAny(task, Task.Delay(waitMs)).GetAwaiter().GetResult() == task)
+            {
+                int n = task.GetAwaiter().GetResult();
+                if (n <= 0) break;
+                ms.Write(buf, 0, n);
+            }
+            else break;
+        }
+        return Encoding.UTF8.GetString(ms.ToArray()).TrimStart('\uFEFF').Trim();
+    }
+}

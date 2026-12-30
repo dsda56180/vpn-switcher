@@ -1,0 +1,17 @@
+# macOS 托盘 App 图标与编译产物
+.DS_Store
+build/
+release-artifacts/
+windows/bin/
+windows/obj/
+windows/publish/
+.token-holder/
+*.user
+*.suo
+.vs/
+
+# 严禁把私人配置与测试临时文件提交到公开仓库
+sysconfig.ini
+key.ini
+*.bak*
+config/*.ini

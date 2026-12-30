@@ -1,0 +1,68 @@
+# VPN Switcher（UniVPN / iNode 无界面超轻量切换器）
+
+一个 **macOS 菜单栏 / Windows 系统托盘**的超轻量 VPN 切换工具：
+只运行 UniVPN **厂家内核**（不启动官方界面），支持 **UniVPN 多个项目/多地址一键互斥切换**，同时与 **iNode** 完全共存（两者可同时在线，互不干扰）。
+
+## 主要特性
+
+- **只跑内核，不跑界面**：直接通过本地 socket RPC 驱动厂家自身的 `UniVPNCS` 内核，无官方 UI、无内存注入、无 Hook。
+- **UniVPN 多项目原地切换**：多个项目配置之间点击一次即可切换（同一时刻只在线一个 UniVPN 项目，避免路由冲突），实测切换约 10–15 秒，全程内核进程复用。
+- **与 iNode 同时在线**：iNode 走它自己的官方服务/客户端（Windows 下 iNode 后台服务常驻，Mac 下独立进程），切换器只负责显示 iNode 状态并提供打开客户端入口，绝不干扰 iNode 连接。
+- **安装包已集成厂家内核二进制**：没有安装官方 UniVPN 的机器，只要安装一次内核服务（Windows）或执行 `.pkg`（macOS）即可使用，无需安装厂家完整客户端。
+- **跨平台配置备份互导**：支持导出/导入配置 zip（`sysconfig.ini` + `key.ini` + `config/*.ini`），Windows 的 GB18030 编码与 macOS 的 UTF-8 编码自动转换。
+- **自带隐私清理**：安装包只带出厂空白模板，绝不包含任何个人账号、密码密文或公司网关配置；账号配置来自你自己本机已有配置或自行导入的备份 zip。
+
+## 下载安装（Releases）
+
+前往仓库 [Releases](../../releases) 页面下载对应平台安装包：
+
+| 平台 | 文件 | 说明 |
+| --- | --- | --- |
+| Windows 10/11 x64 | `VPNSwitcher-1.0.0-win-x64.zip` | 自包含单文件 exe（内嵌 .NET 9 运行时）+ 完整厂家内核 + TAP 驱动 |
+| macOS (Apple Silicon / Intel 按打包版本) | `VPNSwitcher-1.0.0-macOS.pkg` | 标准安装包，把自研 App 与厂家内核一起安装到系统目录 |
+| macOS 绿色版 | `VPNSwitcher-1.0.0-macOS.zip` | `VPN切换器.app`，首次运行自动释放内置内核到系统目录 |
+
+### Windows 使用步骤
+1. 将 zip 整个解压到固定目录（例如桌面或 D 盘），**不要只单独拷出 `VPNSwitcher.exe`**。
+2. 若本机从未安装过官方 UniVPN，双击 **`安装内核服务.bat`**（自动请求 UAC 管理员权限），安装 `UniVPNService` 服务和 TAP 网卡驱动；如果本机已经装过官方 UniVPN，可以直接跳过这一步。
+3. 双击 `VPNSwitcher.exe`（或 `启动VPN切换器.bat`）启动托盘切换器。
+   - 托盘圆点变绿 = UniVPN 已连接；变灰 = 未连接。
+   - 右键菜单点击任意项目即可连接或原地切换；点击带 `✔` 的当前项目即断开。
+   - 菜单内提供 **打开 iNode 客户端** 入口、`导出/导入配置备份 zip`、`开机自动启动`。
+
+### macOS 使用步骤
+1. 下载 `.pkg` 并双击安装（安装过程会请求一次系统管理员密码，用于把厂家内核以安全权限安装到 `/usr/local/libexec/univpn-core`）。
+2. 打开 `VPN切换器.app`（如提示未签名，可在“系统设置 → 隐私与安全性”中允许打开），顶部菜单栏出现图标。
+3. 第一次使用：菜单中选择 **导入配置**（导入之前用官方 UniVPN 或从 Windows 切换器导出的配置 zip），或在菜单中选择已识别出的本地配置项目。
+4. 菜单内同时显示 iNode 状态并可快速打开官方 iNode 客户端；两者互不抢占。
+
+## 命令行用法
+
+### Windows
+```bat
+VPNSwitcher.exe --cli --list             列出所有可用项目（Session 序号 / 配置名 / 用户名）
+VPNSwitcher.exe --connect 广州           连接或切换到指定项目（支持序号、配置名、项目名、用户名；未启动托盘会自动拉起）
+VPNSwitcher.exe --status                 查看 UniVPN 和 iNode 状态
+VPNSwitcher.exe --disconnect             优雅登出并回收内核与占位进程
+```
+
+### macOS
+安装后提供 `/usr/local/bin/vpnctl`（具体以安装脚本为准）或在 App 菜单内直接操作。
+
+## 工作原理简述
+- **Windows**：向本机 `UniVPNService`（`127.0.0.1:29190`）发送 S0 启动请求拿到 CS 监听端口，通过 S1/S2 通道发送本地 RPC（配置读取 `(9,6)` 用 GBK 编码的配置名、线路选择 `(1,18)`、登录 `(3,5)`、隧道启动 CNEM `(5,10)`、登出 `(3,8)`）。厂家 PromoteService 在拉起内核前会查找名为 `UniVPN.exe` 的用户进程复制其登录 token；切换器在程序目录 `.token-holder/` 下生成自身的一个无窗口副本承担该角色（断开/退出时自动回收），从而避免拉起官方界面，也保证 CS 以当前用户身份读取 `%APPDATA%\UniVPN` 下的配置。
+- **macOS**：厂家 `UniVPNPromoteService` + setuid root 的 `UniVPNCS` 抽离到 `/usr/local/libexec/univpn-core`，通过同样的本地 socket 协议驱动，菜单栏 App 常驻管理状态与互斥切换。
+
+## 自行编译
+
+- **Windows**：需要 .NET SDK 9，进入 `windows/` 执行：
+  ```powershell
+  dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o publish
+  ```
+  编译产物可与官方 UniVPN 安装目录中的 `promote/`、`serviceclient/`、`driver/ev/` 及干净 `sysconfig.ini` 一起按上述结构打包。
+- **macOS**：进入 `macos/scripts/` 执行 `./package_pkg.sh`（默认从本机官方 UniVPN 提取 4 个内核文件，或传入自定义内核目录路径）。
+
+## 安全与免责声明
+- 本项目与 UniVPN（联软）、iNode（新华三）官方无任何关联，相关名称归各自权利人所有。
+- 自研代码采用 MIT 许可证；安装包内集成的第三方厂家二进制**版权仍归原厂商所有**，详细说明见 [NOTICE.md](NOTICE.md)。请自行评估所在组织的安全与合规政策后使用。
+- 作者不保证 VPN 服务质量或特定网关的兼容性，请先在非关键场景验证。
