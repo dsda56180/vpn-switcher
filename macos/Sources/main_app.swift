@@ -106,15 +106,14 @@ final class VPNController: ObservableObject {
         } else {
             phase = newPhase
         }
+        TransitionHUDController.shared.update(phase: newPhase)
     }
 
     private func scheduleBannerDismiss(after delay: TimeInterval = 3.2) {
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            withAnimation(.easeOut(duration: 0.35)) {
-                self.phase = .idle
-                self.message = nil
-            }
+            self.message = nil
+            self.setPhase(.idle, animation: .easeOut(duration: 0.35))
         }
         bannerClearItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
@@ -244,6 +243,17 @@ final class VPNController: ObservableObject {
             handleAddRequest(uuid)
             return
         }
+        if url.host == "inode-disconnect" || url.host == "inode_disconn" {
+            disconnectINode()
+            return
+        }
+        if url.host == "inode" {
+            let cid = items.first(where: { $0.name == "coid" })?.value
+            if let cid = cid, let s = uniFirstINode(coid: cid) {
+                selectINode(s)
+            }
+            return
+        }
         if url.host == "uni-disconnect" || url.host == "uni_disconn" {
             disconnectUni()
             return
@@ -254,6 +264,10 @@ final class VPNController: ObservableObject {
                 selectUni(s)
             }
         }
+    }
+
+    private func uniFirstINode(coid: String) -> INodeScene? {
+        iNodeScenes.first(where: { $0.coid == coid }) ?? iNodeScenes.first
     }
 
     func requestAX() {
@@ -474,6 +488,230 @@ struct MenuContentView: View {
         Button("导出 UniVPN 配置备份…") { controller.exportConfig() }
         Button("刷新状态") { controller.refreshManually() }
         Button("退出 VPN切换器") { controller.quitApp() }
+    }
+}
+
+// MARK: - 悬浮过渡动画 HUD（NSPanel 内真实 NSWindow 渲染，动画以 60fps 持续播放）
+
+final class NonKeyHUDPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+final class HUDModel: ObservableObject {
+    @Published var phase: VPNController.TransitionPhase = .idle
+}
+
+struct HUDCardView: View {
+    @ObservedObject var model: HUDModel
+    @State private var angle: Double = 0
+    @State private var pulse = false
+
+    var body: some View {
+        HStack(spacing: 14) {
+            ZStack {
+                if isActive {
+                    // 旋转进度圆弧
+                    Circle()
+                        .stroke(Color.secondary.opacity(0.18), lineWidth: 4)
+                        .frame(width: 34, height: 34)
+                    Circle()
+                        .trim(from: 0.12, to: 0.85)
+                        .stroke(accentColor, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                        .frame(width: 34, height: 34)
+                        .rotationEffect(.degrees(angle))
+                    Image(systemName: isDisconnecting ? "lock.open" : "lock.shield")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(accentColor)
+                } else {
+                    Circle()
+                        .fill(accentColor.opacity(0.16))
+                        .frame(width: 36, height: 36)
+                        .scaleEffect(pulse ? 1.0 : 0.5)
+                    Image(systemName: isSuccess ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .font(.system(size: 28))
+                        .foregroundColor(accentColor)
+                        .scaleEffect(pulse ? 1.0 : 0.3)
+                }
+            }
+            .frame(width: 38, height: 38)
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text(titleText)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                Text(subtitleText)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .frame(width: 336, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.ultraThickMaterial)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                )
+        )
+        .shadow(color: Color.black.opacity(0.22), radius: 18, x: 0, y: 8)
+        .padding(10)
+        .onAppear { syncAnimations() }
+        .onChange(of: model.phase) { _ in syncAnimations() }
+    }
+
+    private var isActive: Bool {
+        switch model.phase {
+        case .connecting, .disconnecting: return true
+        default: return false
+        }
+    }
+
+    private var isDisconnecting: Bool {
+        if case .disconnecting = model.phase { return true }
+        return false
+    }
+
+    private var isSuccess: Bool {
+        if case .succeeded = model.phase { return true }
+        return false
+    }
+
+    private var accentColor: Color {
+        if isSuccess { return .green }
+        if case .failed = model.phase { return .orange }
+        if isDisconnecting { return .orange }
+        return Color(red: 0.2, green: 0.62, blue: 1.0)
+    }
+
+    private var titleText: String {
+        switch model.phase {
+        case .connecting(let s): return s.replacingOccurrences(of: "…", with: "")
+        case .disconnecting(let s): return s.replacingOccurrences(of: "…", with: "")
+        default: return model.phase.text
+        }
+    }
+
+    private var subtitleText: String {
+        switch model.phase {
+        case .connecting: return "正在建立安全隧道，请稍候…"
+        case .disconnecting: return "正在注销会话并清理虚拟网卡…"
+        case .succeeded: return "连接状态已更新"
+        case .failed: return "未完成操作，可展开菜单查看详情"
+        case .idle: return ""
+        }
+    }
+
+    private func syncAnimations() {
+        withAnimation(.easeInOut(duration: 0.25)) { }
+        if isActive {
+            angle = 0
+            withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
+                angle = 360
+            }
+        } else {
+            withTransaction(Transaction(animation: nil)) { pulse = false }
+            withAnimation(.spring(response: 0.42, dampingFraction: 0.55)) {
+                pulse = true
+            }
+        }
+    }
+}
+
+final class TransitionHUDController {
+    static let shared = TransitionHUDController()
+    private var panel: NonKeyHUDPanel?
+    private let model = HUDModel()
+    private var hideWorkItem: DispatchWorkItem?
+    private var closeGen: Int = 0
+
+    func update(phase: VPNController.TransitionPhase) {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+        switch phase {
+        case .idle:
+            fadeOutAndClose(duration: 0.25)
+        case .connecting, .disconnecting:
+            model.phase = phase
+            showPanel(initialSlide: true)
+        case .succeeded, .failed:
+            model.phase = phase
+            showPanel(initialSlide: false)
+            let item = DispatchWorkItem { [weak self] in
+                self?.fadeOutAndClose(duration: 0.4)
+            }
+            hideWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: item)
+        }
+    }
+
+    private func ensurePanel() -> NonKeyHUDPanel {
+        if let p = panel { return p }
+        let p = NonKeyHUDPanel(contentRect: NSRect(x: 0, y: 0, width: 356, height: 86),
+                              styleMask: [.borderless, .nonactivatingPanel],
+                              backing: .buffered, defer: false)
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = false
+        p.level = .floating
+        p.ignoresMouseEvents = true
+        p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        p.contentView = NSHostingView(rootView: HUDCardView(model: model))
+        panel = p
+        return p
+    }
+
+    private func targetFrame() -> NSRect {
+        let screen = NSScreen.main ?? NSScreen.screens.first!
+        let sf = screen.frame
+        let visibleMaxY = screen.visibleFrame.maxY
+        let w: CGFloat = 356, h: CGFloat = 86
+        return NSRect(x: sf.maxX - w - 24, y: visibleMaxY - h - 12, width: w, height: h)
+    }
+
+    private func showPanel(initialSlide: Bool) {
+        closeGen &+= 1
+        let p = ensurePanel()
+        let endFrame = targetFrame()
+        if !p.isVisible || initialSlide {
+            let startFrame = endFrame.offsetBy(dx: 0, dy: 14)
+            p.setFrame(startFrame, display: true)
+            p.alphaValue = 0
+            p.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.28
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                p.animator().setFrame(endFrame, display: true)
+                p.animator().alphaValue = 1
+            }
+        } else {
+            p.setFrame(endFrame, display: true)
+            p.alphaValue = 1
+        }
+    }
+
+    private func fadeOutAndClose(duration: TimeInterval) {
+        guard let p = panel, p.isVisible else { return }
+        let genAtClose = closeGen
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            p.animator().alphaValue = 0
+        }, completionHandler: { [weak self, weak p] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if self.closeGen == genAtClose {
+                    p?.orderOut(nil)
+                    p?.alphaValue = 1
+                }
+            }
+        })
     }
 }
 
