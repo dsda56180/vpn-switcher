@@ -38,6 +38,31 @@ final class VPNController: ObservableObject {
     @Published var busy: Bool = false
     @Published var axTrusted: Bool = false
 
+    enum TransitionPhase: Equatable {
+        case idle
+        case connecting(String)
+        case disconnecting(String)
+        case succeeded(String)
+        case failed(String)
+
+        var text: String {
+            switch self {
+            case .idle: return ""
+            case .connecting(let s), .disconnecting(let s), .succeeded(let s), .failed(let s): return s
+            }
+        }
+    }
+
+    @Published var phase: TransitionPhase = .idle
+    private var bannerClearItem: DispatchWorkItem?
+
+    var isTransitioning: Bool {
+        switch phase {
+        case .connecting, .disconnecting: return true
+        default: return false
+        }
+    }
+
     private var timer: Timer?
     private let workQueue = DispatchQueue(label: "com.daisd.vpnswitcher.work", qos: .userInitiated)
 
@@ -67,58 +92,85 @@ final class VPNController: ObservableObject {
     }
 
     var menuIcon: String {
+        if isTransitioning { return "arrow.triangle.2.circlepath" }
         if iNodeConnected && uniConnected { return "lock.shield.fill" }
         if iNodeConnected || uniConnected { return "lock.shield" }
         return "lock.open"
     }
 
-    private func run(_ startMessage: String, _ work: @escaping () -> Bool, done: @escaping (Bool) -> Void) {
+    private func setPhase(_ newPhase: TransitionPhase, animation: Animation? = .spring(response: 0.35, dampingFraction: 0.82)) {
+        bannerClearItem?.cancel()
+        bannerClearItem = nil
+        if let a = animation {
+            withAnimation(a) { phase = newPhase }
+        } else {
+            phase = newPhase
+        }
+    }
+
+    private func scheduleBannerDismiss(after delay: TimeInterval = 3.2) {
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            withAnimation(.easeOut(duration: 0.35)) {
+                self.phase = .idle
+                self.message = nil
+            }
+        }
+        bannerClearItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func run(_ startPhase: TransitionPhase, _ work: @escaping () -> Bool, resultMessage: @escaping (Bool) -> String) {
         guard !busy else { return }
         busy = true
-        message = startMessage
+        message = startPhase.text
+        setPhase(startPhase)
         workQueue.async {
             let ok = work()
             DispatchQueue.main.async {
+                let msg = resultMessage(ok)
                 self.busy = false
-                done(ok)
+                self.message = msg
                 self.refresh()
+                self.setPhase(ok ? .succeeded(msg) : .failed(msg))
+                self.scheduleBannerDismiss()
             }
         }
     }
 
     func selectINode(_ scene: INodeScene) {
         let scenes = iNodeScenes
-        run("正在切换 iNode 到 \(scene.name)…", {
+        run(.connecting("正在连接 iNode：\(scene.name)…"), {
             VPNCore.switchINode(to: scene, scenes: scenes)
-        }, done: { ok in
-            self.message = ok ? "iNode 已连接：\(scene.name)" : "iNode 连接失败（可检查该场景账号/网关或查看日志）"
+        }, resultMessage: { ok in
+            ok ? "iNode 已连接：\(scene.name)" : "iNode 连接失败（可检查该场景账号/网关或查看日志）"
         })
     }
 
     func disconnectINode() {
-        run("正在断开 iNode…", {
+        run(.disconnecting("正在断开 iNode…"), {
             VPNCore.disconnectINode()
-        }, done: { ok in
-            self.message = ok ? "iNode 已断开" : "iNode 断开失败"
+        }, resultMessage: { ok in
+            ok ? "iNode 已断开" : "iNode 断开失败"
         })
     }
 
     func selectUni(_ session: UniSession) {
-        run("正在无界面连接 UniVPN：\(session.displayName)（\(session.user)）…", {
+        run(.connecting("正在连接 UniVPN：\(session.displayName)…"), {
             VPNCore.switchUni(to: session)
-        }, done: { ok in
+        }, resultMessage: { ok in
             let info = UniCoreManager.shared.currentUtunInfo
-            self.message = ok
+            return ok
                 ? "UniVPN 已连接：\(session.displayName)（\(session.user)）\(info.1)"
                 : "UniVPN 连接失败：\(VPNCore.lastUniError)"
         })
     }
 
     func disconnectUni() {
-        run("正在断开 UniVPN…", {
+        run(.disconnecting("正在断开 UniVPN…"), {
             VPNCore.disconnectUni()
-        }, done: { ok in
-            self.message = ok ? "UniVPN 已断开，内核已退出" : "UniVPN 断开失败"
+        }, resultMessage: { ok in
+            ok ? "UniVPN 已断开，内核已退出" : "UniVPN 断开失败"
         })
     }
 
@@ -244,14 +296,142 @@ final class VPNController: ObservableObject {
     }
 }
 
+// 连接/断开过渡横幅：进行中显示旋转图标 + 进度条，完成时弹簧弹出结果图标并自动淡出
+struct TransitionBannerView: View {
+    let phase: VPNController.TransitionPhase
+    @State private var spinning = false
+    @State private var appeared = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                iconView
+                    .frame(width: 18, height: 18)
+                Text(phase.text)
+                    .font(.callout)
+                    .foregroundColor(textColor)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if isActive {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(barColor)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(backgroundColor)
+        )
+        .padding(.horizontal, 8)
+        .padding(.top, 4)
+        .onAppear {
+            spinning = true
+            if !isActive {
+                withTransaction(Transaction(animation: nil)) { spinning = false }
+                withAnimation(.spring(response: 0.38, dampingFraction: 0.58)) { spinning = true }
+            }
+        }
+        .onChange(of: phase) {
+            withTransaction(Transaction(animation: nil)) { spinning = false }
+            startSpin()
+        }
+    }
+
+    private var isActive: Bool {
+        switch phase {
+        case .connecting, .disconnecting: return true
+        default: return false
+        }
+    }
+
+    private var isSuccess: Bool {
+        if case .succeeded = phase { return true }
+        return false
+    }
+
+    private var isFailure: Bool {
+        if case .failed = phase { return true }
+        return false
+    }
+
+    private var isDisconnecting: Bool {
+        if case .disconnecting = phase { return true }
+        return false
+    }
+
+    private var iconColor: Color {
+        if isSuccess { return .green }
+        if isFailure { return .orange }
+        if isDisconnecting { return .orange }
+        return .accentColor
+    }
+
+    private var textColor: Color {
+        if isFailure { return .orange }
+        return .primary
+    }
+
+    private var barColor: Color {
+        isDisconnecting ? .orange : .accentColor
+    }
+
+    private var backgroundColor: Color {
+        if isSuccess { return Color.green.opacity(0.10) }
+        if isFailure { return Color.orange.opacity(0.12) }
+        if isDisconnecting { return Color.orange.opacity(0.10) }
+        return Color.accentColor.opacity(0.10)
+    }
+
+    @ViewBuilder
+    private var iconView: some View {
+        if isActive {
+            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                .font(.system(size: 15))
+                .foregroundColor(iconColor)
+                .rotationEffect(.degrees(spinning ? 360 : 0))
+        } else if isSuccess {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 15))
+                .foregroundColor(iconColor)
+                .scaleEffect(spinning ? 1.0 : 0.2)
+        } else {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 15))
+                .foregroundColor(iconColor)
+                .scaleEffect(spinning ? 1.0 : 0.2)
+        }
+    }
+
+    private func startSpin() {
+        spinning = false
+        if isActive {
+            withAnimation(.linear(duration: 1.4).repeatForever(autoreverses: false)) {
+                spinning = true
+            }
+        } else {
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.58)) {
+                spinning = true
+            }
+        }
+    }
+}
+
 struct MenuContentView: View {
     @ObservedObject var controller: VPNController
 
     func mark(_ active: Bool) -> String { active ? "● " : "○ " }
 
     var body: some View {
-        if let msg = controller.message {
+        if controller.phase != .idle {
+            TransitionBannerView(phase: controller.phase)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            Divider()
+        } else if let msg = controller.message {
             Text(msg)
+                .transition(.opacity)
             Divider()
         }
 
@@ -408,8 +588,11 @@ struct VPNSwitcherApp: App {
     var body: some Scene {
         MenuBarExtra {
             MenuContentView(controller: controller)
+                .animation(.spring(response: 0.35, dampingFraction: 0.85), value: controller.phase)
         } label: {
             Image(systemName: controller.menuIcon)
+                .symbolEffect(.pulse, options: .repeating, isActive: controller.isTransitioning)
+                .contentTransition(.symbolEffect(.replace))
         }
         .menuBarExtraStyle(.menu)
     }
