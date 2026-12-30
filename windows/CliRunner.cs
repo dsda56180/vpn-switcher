@@ -91,7 +91,7 @@ static class CliRunner
                     string inoSel = args.Length >= 2 ? args[1] : "";
                     try
                     {
-                        string rr = IpcClient.Send("CONNECT_INODE " + inoSel, 120000);
+                        string rr = IpcClient.Send("CONNECT_INODE " + inoSel, 200000);
                         Console.WriteLine(rr.StartsWith("OK:") ? rr.Substring(3).Trim() : rr);
                         return rr.StartsWith("OK:") ? 0 : 2;
                     }

@@ -193,7 +193,9 @@ public static class INodeKernel
         return (true, dir);
     }
 
-    private static RunnerResponse InvokeINodeCmd(string inoDir, List<string> args, int timeoutMs)
+    private static DateTime _lastDisconnectDone = DateTime.MinValue;
+
+    private static RunnerResponse InvokeINodeCmd(string inoDir, List<string> args, int timeoutMs, bool watchOnline = false)
     {
         lock (_cmdLock)
         {
@@ -229,6 +231,12 @@ public static class INodeKernel
                 long lastKick = sw.ElapsedMilliseconds;
                 while (sw.ElapsedMilliseconds < timeoutMs)
                 {
+                    // 若检测到虚拟网卡已拿到隧道 IP，立即视为上线成功（厂家命令返回可能滞后几十秒）
+                    if (watchOnline && UniVpnManager.GetINodeStatus().connected)
+                    {
+                        Thread.Sleep(2000);
+                        return new RunnerResponse { Stdout = "Success: iNode virtual NIC online" };
+                    }
                     if (File.Exists(outFile))
                     {
                         Thread.Sleep(150);
@@ -313,12 +321,21 @@ public static class INodeKernel
 
         try
         {
+            // 若刚执行过断开，给厂家守护进程清理路由的时间，避免查询连接信息 IPC 超时误报 C1008
+            double sinceDisc = (DateTime.Now - _lastDisconnectDone).TotalSeconds;
+            if (sinceDisc < 12)
+            {
+                log($"[iNode] 上次断开的路由清理收尾中，等待 {Math.Ceiling(12 - sinceDisc)} 秒后再发起连接…");
+                Thread.Sleep(TimeSpan.FromSeconds(Math.Ceiling(12 - sinceDisc)));
+            }
+
             log($"[iNode] 正在准备连接场景「{target.SceneName}」…");
             // 若已有 iNode 在线会话，先下线
             if (UniVpnManager.GetINodeStatus().connected)
             {
                 log("[iNode] 当前已有 iNode 连接，先断开旧连接…");
                 DisconnectInternal(inoDir, scenes, null, log);
+                Thread.Sleep(8000);
             }
 
             string pwdPlain = DecryptPassword(inoDir, target.EncPassword);
@@ -330,7 +347,16 @@ public static class INodeKernel
             if (!string.IsNullOrWhiteSpace(target.CoName)) { args.Add("-c"); args.Add(target.CoName); }
 
             log($"[iNode] 无界面内核请求认证（网关 {target.Gateway}，无需打开官方界面）…");
-            var resp = InvokeINodeCmd(inoDir, args, 90000);
+            var resp = InvokeINodeCmd(inoDir, args, 150000, watchOnline: true);
+
+            // 本地已确认场景与连接配置存在，若后台仍回 C1008（多为刚断开后守护进程忙/IPC 超时），自动重试一次
+            if (!UniVpnManager.GetINodeStatus().connected &&
+                (resp.Stdout.Contains("C1008", StringComparison.OrdinalIgnoreCase) || IniGet(resp.Rini, "ErrMsg").Contains("C1008")))
+            {
+                log("[iNode] 厂家后台连接查询忙（C1008），8 秒后自动重试一次…");
+                Thread.Sleep(8000);
+                resp = InvokeINodeCmd(inoDir, args, 150000, watchOnline: true);
+            }
 
             string authResult = IniGet(resp.Rini, "AuthResult");
             string errMsg = IniGet(resp.Rini, "ErrMsg");
@@ -402,13 +428,16 @@ public static class INodeKernel
         bool ok = resp.Stdout.Contains("Success:", StringComparison.OrdinalIgnoreCase) ||
                   authResult.Equals("success", StringComparison.OrdinalIgnoreCase);
 
-        // 等待虚拟网卡 IP 消失
-        for (int i = 0; i < 10; i++)
+        // 等待虚拟网卡 IP 消失，再留 3 秒缓冲给后台清理路由
+        bool gone = !UniVpnManager.GetINodeStatus().connected;
+        for (int i = 0; i < 15 && !gone; i++)
         {
-            if (!UniVpnManager.GetINodeStatus().connected) return true;
             Thread.Sleep(1000);
+            gone = !UniVpnManager.GetINodeStatus().connected;
         }
-        return ok || !UniVpnManager.GetINodeStatus().connected;
+        _lastDisconnectDone = DateTime.Now;
+        Thread.Sleep(3000);
+        return gone || ok;
     }
 
     public static string Disconnect(Action<string> log = null)
