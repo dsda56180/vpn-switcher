@@ -1,0 +1,31 @@
+#!/bin/bash
+set -e
+CORE=/usr/local/libexec/univpn-core
+APP=/Applications/VPN切换器.app
+chown -R root:wheel "$CORE"
+chmod 755 "$CORE" "$CORE/promote" "$CORE/serviceclient"
+chmod 755 "$CORE/promote/UniVPNPromoteService"
+chmod 4755 "$CORE/serviceclient/UniVPNCS"
+chmod 644 "$CORE/serviceclient/"*.dylib
+mkdir -p /usr/local/bin
+ln -sf "$APP/Contents/Resources/vpnctl" /usr/local/bin/vpnctl
+# 注册当前登录用户的开机自启 LaunchAgent
+U=$(stat -f %Su /dev/console 2>/dev/null || true)
+if [ -n "$U" ] && [ "$U" != "root" ]; then
+  HOME_DIR=$(dscl . -read "/Users/$U" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+  [ -z "$HOME_DIR" ] && HOME_DIR="/Users/$U"
+  LA_DIR="$HOME_DIR/Library/LaunchAgents"
+  mkdir -p "$LA_DIR"
+  cat > "$LA_DIR/com.daisd.vpnswitcher.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.daisd.vpnswitcher</string>
+<key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-a</string><string>/Applications/VPN切换器.app</string></array>
+<key>RunAtLoad</key><true/>
+</dict></plist>
+PLIST
+  chown "$U":staff "$LA_DIR/com.daisd.vpnswitcher.plist"
+  chmod 644 "$LA_DIR/com.daisd.vpnswitcher.plist"
+fi
+exit 0

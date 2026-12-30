@@ -15,3 +15,5 @@ sysconfig.ini
 key.ini
 *.bak*
 config/*.ini
+macos/build/
+packages/

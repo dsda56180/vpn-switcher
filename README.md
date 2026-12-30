@@ -47,7 +47,15 @@ VPNSwitcher.exe --disconnect             优雅登出并回收内核与占位进
 ```
 
 ### macOS
-安装后提供 `/usr/local/bin/vpnctl`（具体以安装脚本为准）或在 App 菜单内直接操作。
+`.pkg` 安装后会自动链接命令行工具 `/usr/local/bin/vpnctl`（UniVPN 控制指令通过常驻菜单栏 App 执行，隧道不会因命令结束而中断）：
+```bash
+vpnctl --status                 查看 iNode 场景、UniVPN 状态与所有会话列表
+vpnctl --uni 4                  按序号或配置名或用户名连接 UniVPN（例如 --uni 4 或 --uni 广州.ini）
+vpnctl --uni-disconnect         优雅断开 UniVPN 并退出内核
+vpnctl --inode <场景名>          连接指定 iNode 场景（场景名可用 --status 查看）
+vpnctl --inode-disconnect       断开 iNode
+```
+另外绿色版 zip 内 App 的 `Contents/Resources/vpnctl` 也可直接使用。
 
 ## 工作原理简述
 - **Windows**：向本机 `UniVPNService`（`127.0.0.1:29190`）发送 S0 启动请求拿到 CS 监听端口，通过 S1/S2 通道发送本地 RPC（配置读取 `(9,6)` 用 GBK 编码的配置名、线路选择 `(1,18)`、登录 `(3,5)`、隧道启动 CNEM `(5,10)`、登出 `(3,8)`）。厂家 PromoteService 在拉起内核前会查找名为 `UniVPN.exe` 的用户进程复制其登录 token；切换器在程序目录 `.token-holder/` 下生成自身的一个无窗口副本承担该角色（断开/退出时自动回收），从而避免拉起官方界面，也保证 CS 以当前用户身份读取 `%APPDATA%\UniVPN` 下的配置。

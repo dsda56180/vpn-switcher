@@ -1,0 +1,87 @@
+import Foundation
+import AppKit
+import ApplicationServices
+
+func printStatus() {
+    let scenes = VPNCore.loadINodeScenes()
+    let ins = VPNCore.iNodeStatus()
+    let sessions = VPNCore.loadUniSessions()
+    let us = VPNCore.uniStatus()
+    print("AX trusted: \(AXIsProcessTrusted())")
+    print("iNode connected=\(ins.connected) coid=\(ins.coid ?? "-")")
+    for s in scenes {
+        print("  iNode scene[\(s.index)] \(s.name) coid=\(s.coid) gw=\(s.gateway)")
+    }
+    print("UniVPN running=\(us.running) connected=\(us.connected) user=\(us.user ?? "-") profile=\(us.profile ?? us.ipname ?? "-")")
+    for s in sessions {
+        print("  Uni[\(s.index)] \(s.profile) user=\(s.user) last=\(s.lastAddr)")
+    }
+}
+
+// Uni 控制交给常驻菜单栏 App（socket 由常驻进程持有，CLI 退出不会带走隧道）
+func sendURLToApp(_ urlStr: String) -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    p.arguments = ["-b", "com.daisd.vpnswitcher", urlStr]
+    try? p.run()
+    p.waitUntilExit()
+    return p.terminationStatus == 0
+}
+
+let args = CommandLine.arguments
+if args.count < 2 {
+    print("usage: vpnctl --status | --inode <name> | --inode-disconnect | --uni <user|index> | --uni-disconnect")
+    exit(2)
+}
+switch args[1] {
+case "--status":
+    printStatus()
+case "--inode":
+    guard args.count >= 3 else { print("missing scene name"); exit(2) }
+    let scenes = VPNCore.loadINodeScenes()
+    guard let sc = scenes.first(where: { $0.name == args[2] || $0.coid == args[2] }) else {
+        print("scene not found: \(args[2])"); exit(2)
+    }
+    let ok = VPNCore.switchINode(to: sc, scenes: scenes)
+    print(ok ? "OK" : "FAIL")
+    exit(ok ? 0 : 1)
+case "--inode-disconnect":
+    let ok = VPNCore.disconnectINode()
+    print(ok ? "OK" : "FAIL")
+    exit(ok ? 0 : 1)
+case "--uni":
+    guard args.count >= 3 else { print("missing target"); exit(2) }
+    let sessions = VPNCore.loadUniSessions()
+    let target = sessions.first(where: { $0.user == args[2] || "\($0.index)" == args[2] || $0.profile == args[2] })
+    guard let t = target else { print("session not found: \(args[2])"); exit(2) }
+    _ = sendURLToApp("vpnswitcher://uni?index=\(t.index)")
+    print("已下发无界面连接指令到常驻切换器：\(t.profile)（\(t.user)）")
+    // 轮询状态最多 50s
+    let deadline = Date().addingTimeInterval(50)
+    while Date() < deadline {
+        Thread.sleep(forTimeInterval: 1.0)
+        let st = VPNCore.uniStatus()
+        if st.connected && st.profile == t.profile && st.user == t.user {
+            print("OK 已连接 \(st.profile ?? "") (\(st.user ?? ""))")
+            exit(0)
+        }
+    }
+    print("已下发，等待隧道就绪超时（请查看菜单栏切换器顶部消息）")
+    exit(1)
+case "--uni-disconnect":
+    _ = sendURLToApp("vpnswitcher://uni-disconnect")
+    let deadline = Date().addingTimeInterval(25)
+    while Date() < deadline {
+        Thread.sleep(forTimeInterval: 0.8)
+        let st = VPNCore.uniStatus()
+        if !st.connected && !st.running {
+            print("OK 已断开并退出内核")
+            exit(0)
+        }
+    }
+    print("OK 已下发断开")
+    exit(0)
+default:
+    print("unknown option")
+    exit(2)
+}
