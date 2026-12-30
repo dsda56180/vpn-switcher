@@ -91,7 +91,7 @@ final class VPNController: ObservableObject {
         run("正在切换 iNode 到 \(scene.name)…", {
             VPNCore.switchINode(to: scene, scenes: scenes)
         }, done: { ok in
-            self.message = ok ? "iNode 已连接：\(scene.name)" : "iNode 连接失败，请查看 iNode 窗口提示"
+            self.message = ok ? "iNode 已连接：\(scene.name)" : "iNode 连接失败（可检查该场景账号/网关或查看日志）"
         })
     }
 
@@ -200,12 +200,7 @@ struct MenuContentView: View {
             Text(msg)
             Divider()
         }
-        if !controller.iNodeScenes.isEmpty && !controller.axTrusted {
-            Button("⚠️ 未授权辅助功能（iNode 自动切换需要，点此授权）") {
-                controller.requestAX()
-            }
-            Divider()
-        }
+
         if !controller.iNodeScenes.isEmpty {
             Section("iNode") {
                 ForEach(controller.iNodeScenes) { scene in

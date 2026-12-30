@@ -118,8 +118,8 @@ enum VPNCore {
         return inodeLogDir + "/" + last
     }
 
-    // 通过 iNodeSslvpn 日志判断 iNode 是否已连接以及连接的是哪个 coid
-    static func iNodeStatus() -> INodeStatus {
+    // 兜底：通过 iNodeSslvpn 日志判断 iNode 是否已连接
+    static func iNodeStatusFromLog() -> INodeStatus {
         var st = INodeStatus()
         guard let path = latestINodeLogPath(), let text = readText(path) else { return st }
         var lastStart: String? = nil
@@ -134,13 +134,7 @@ enum VPNCore {
                 st.connected = true
                 st.coid = lastStart
             }
-            if line.contains("StopConn: stop connection success") {
-                st.connected = false
-                st.coid = nil
-            }
-            if line.contains("svpn.mgr.qryAuthParam: failed")
-                || line.contains("failed to connect the remote server")
-                || line.contains("StartConn: start connection failed") {
+            if line.contains("StopConn: stop connection success") || line.contains("Failed to be authenticated") {
                 st.connected = false
                 st.coid = nil
             }
@@ -148,12 +142,152 @@ enum VPNCore {
         return st
     }
 
-    // MARK: iNode 进程 / 窗口
+    // MARK: iNode 后台内核直控（NPIPE /tmp/iNode/iNodeCmn msgId=5 + UDP 50001 状态查询）
+    // 隧道认证、路由、DNS 全部运行在 root 守护进程 AuthenMngService 内；
+    // 本模块只向本地 FIFO 写入与官方 UI 一致的 48 字节头 + 二进制协议负载，并通过本机 UDP 50001 查询状态。
+    // 不启动 iNodeClient.app，不点击窗口，不需要辅助功能权限或管理员密码。
 
-    static func findINodeApp() -> NSRunningApplication? {
-        return NSWorkspace.shared.runningApplications.first {
-            $0.executableURL?.path == inodeAppPath + "/Contents/MacOS/iNodeTray"
+    private static let inodeNpipePath = "/tmp/iNode/iNodeCmn"
+    private static let inodeUtilPath = inodeRoot + "/libs/libiNodeUtility.dylib"
+
+    private static let inodeCryptoHandle: UnsafeMutableRawPointer? = dlopen(inodeUtilPath, RTLD_LAZY | RTLD_LOCAL)
+
+    private static func putU32LE(_ buf: inout [UInt8], _ off: Int, _ v: UInt32) {
+        buf[off] = UInt8(v & 0xff)
+        buf[off + 1] = UInt8((v >> 8) & 0xff)
+        buf[off + 2] = UInt8((v >> 16) & 0xff)
+        buf[off + 3] = UInt8((v >> 24) & 0xff)
+    }
+
+    private static func putI32LE(_ buf: inout [UInt8], _ off: Int, _ v: Int32) {
+        putU32LE(&buf, off, UInt32(bitPattern: v))
+    }
+
+    private static func putU16BE(_ buf: inout [UInt8], _ off: Int, _ v: UInt16) {
+        buf[off] = UInt8((v >> 8) & 0xff)
+        buf[off + 1] = UInt8(v & 0xff)
+    }
+
+    private static func putStr(_ buf: inout [UInt8], _ off: Int, _ str: String, _ maxLen: Int) {
+        let b = Array(str.utf8.prefix(max(0, maxLen - 1)))
+        for (i, byte) in b.enumerated() { buf[off + i] = byte }
+    }
+
+    private static func readICNF(coid: String) -> [String: String] {
+        guard let data = FileManager.default.contents(atPath: inodeClientFiles + "/7000/\(coid).icnf") else { return [:] }
+        let text = String(data: data, encoding: .utf8) ?? (String(data: data, encoding: gb18030Encoding) ?? "")
+        var kv: [String: String] = [:]
+        for raw in text.components(separatedBy: .newlines) {
+            guard let eq = raw.firstIndex(of: "=") else { continue }
+            let k = String(raw[..<eq]).trimmingCharacters(in: .whitespaces)
+            let v = String(raw[raw.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            kv[k] = v
         }
+        return kv
+    }
+
+    private static func decryptINodePassword(_ enc: String) -> [UInt8]? {
+        guard let h = inodeCryptoHandle, let sym = dlsym(h, "utl_decrpt") else { return nil }
+        typealias DecFn = @convention(c) (UnsafeMutablePointer<CChar>, UnsafeMutablePointer<Int32>, UnsafePointer<CChar>, Int32) -> Int32
+        let fn = unsafeBitCast(sym, to: DecFn.self)
+        var out = [CChar](repeating: 0, count: 512)
+        var n: Int32 = Int32(out.count)
+        let rc = enc.withCString { ptr -> Int32 in fn(&out, &n, ptr, 0) }
+        guard rc == 0, n > 0, Int(n) <= out.count else { return nil }
+        return out.prefix(Int(n)).map { UInt8(bitPattern: $0) }
+    }
+
+    // 官方 NPIPE 单次 writev：48 字节小端头 + 负载
+    private static func sendINodeNpipe(msgId: UInt32, payload: [UInt8]) -> Bool {
+        var hdr = [UInt8](repeating: 0, count: 48)
+        putU32LE(&hdr, 0, 1)
+        putU32LE(&hdr, 4, UInt32(Date().timeIntervalSince1970) & 0xffffffff)
+        putStr(&hdr, 8, "iNodeClient", 32)
+        putU32LE(&hdr, 40, msgId)
+        putU32LE(&hdr, 44, UInt32(payload.count))
+
+        let fd = open(inodeNpipePath, O_RDWR)
+        guard fd >= 0 else {
+            log("无法打开 iNode 本地通信管道 \(inodeNpipePath)")
+            return false
+        }
+        defer { close(fd) }
+
+        return hdr.withUnsafeBufferPointer { hb in
+            payload.withUnsafeBufferPointer { pb in
+                var iov = [
+                    iovec(iov_base: UnsafeMutableRawPointer(mutating: hb.baseAddress), iov_len: hdr.count),
+                    iovec(iov_base: UnsafeMutableRawPointer(mutating: pb.baseAddress), iov_len: payload.count)
+                ]
+                let written = writev(fd, &iov, 2)
+                return written == Int(hdr.count + payload.count)
+            }
+        }
+    }
+
+    // UDP 127.0.0.1:50001 查询场景状态：返回厂家下层状态码（1=未连接，0/3=连接中或断开中，2=已连接在线）
+    static func inodeUdpState(coid: Int) -> Int? {
+        let fd = socket(AF_INET, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var tv = timeval(tv_sec: 0, tv_usec: 350_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var pkt = [UInt8](repeating: 0, count: 12)
+        putU16BE(&pkt, 0, 7000)
+        putU16BE(&pkt, 2, UInt16(coid & 0xffff))
+        pkt[8] = 7
+
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = UInt16(50001).bigEndian
+        dst.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let sent = pkt.withUnsafeBytes { pb in
+            withUnsafePointer(to: &dst) { dp in
+                dp.withMemoryRebound(to: sockaddr.self, capacity: 1) { sp in
+                    sendto(fd, pb.baseAddress, pkt.count, 0, sp, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+        guard sent == pkt.count else { return nil }
+
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let got = recvfrom(fd, &buf, buf.count, 0, nil, nil)
+        guard got >= 18 else { return nil }
+        // 报文头 12 字节，回复消息类型在偏移 8，属性 TLV 从 12 开始（tag 0x15 为状态值）
+        guard buf[8] == 8 else { return nil }
+        var i = 12
+        while i + 2 <= Int(got) {
+            let tag = Int(buf[i])
+            let rlen = Int(buf[i + 1])
+            guard rlen >= 2, i + rlen <= Int(got) else { break }
+            if tag == 0x15 && rlen >= 6 {
+                return (Int(buf[i + 2]) << 24) | (Int(buf[i + 3]) << 16) | (Int(buf[i + 4]) << 8) | Int(buf[i + 5])
+            }
+            i += rlen
+        }
+        return nil
+    }
+
+    static func iNodeStatus() -> INodeStatus {
+        var st = INodeStatus()
+        let scenes = loadINodeScenes()
+        if scenes.isEmpty { return iNodeStatusFromLog() }
+        var gotAnyReply = false
+        for s in scenes {
+            if let cid = Int(s.coid), let v = inodeUdpState(coid: cid) {
+                gotAnyReply = true
+                if v == 2 {
+                    st.connected = true
+                    st.coid = s.coid
+                    return st
+                }
+            }
+        }
+        if gotAnyReply { return st }
+        return iNodeStatusFromLog()
     }
 
     static func findUniApp() -> NSRunningApplication? {
@@ -162,172 +296,133 @@ enum VPNCore {
         }
     }
 
-    static func inodeWindowBounds(pid: pid_t) -> CGRect? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
-        var best: CGRect? = nil
-        for w in list {
-            guard let ownerPID = w["kCGWindowOwnerPID"] as? pid_t, ownerPID == pid else { continue }
-            guard let layer = w["kCGWindowLayer"] as? Int, layer == 0 else { continue }
-            guard let b = w["kCGWindowBounds"] as? [String: Any],
-                  let x = b["X"] as? CGFloat, let y = b["Y"] as? CGFloat,
-                  let width = b["Width"] as? CGFloat, let height = b["Height"] as? CGFloat else { continue }
-            if width >= 250 && height >= 400 {
-                let rect = CGRect(x: x, y: y, width: width, height: height)
-                if best == nil || rect.width * rect.height > best!.width * best!.height { best = rect }
-            }
-        }
-        return best
-    }
-
-    static func postKey(_ code: CGKeyCode) {
-        let src = CGEventSource(stateID: .hidSystemState)
-        CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)?.post(tap: .cghidEventTap)
-        usleep(60_000)
-        CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)?.post(tap: .cghidEventTap)
-    }
-
-    static func inodeHasDialog(pid: pid_t) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
-        for w in list {
-            guard let ownerPID = w["kCGWindowOwnerPID"] as? pid_t, ownerPID == pid else { continue }
-            guard let layer = w["kCGWindowLayer"] as? Int, layer != 0 else { continue }
-            if let b = w["kCGWindowBounds"] as? [String: Any],
-               let width = b["Width"] as? CGFloat, let height = b["Height"] as? CGFloat,
-               width >= 150 && height >= 80 {
-                return true
-            }
-        }
-        return false
-    }
-
-    // 关闭 iNode 的 ProcessNotifydlg 提示框（Esc 可关闭）
-    static func dismissINodeDialogs(pid: pid_t) {
-        guard inodeHasDialog(pid: pid) else { return }
-        if let app = findINodeApp() { app.activate(options: [.activateAllWindows]) }
-        usleep(350_000)
-        postKey(53)
-        usleep(600_000)
-    }
-
-    static func ensureINodeWindow() -> CGRect? {
-        var app = findINodeApp()
-        if app == nil {
-            let url = URL(fileURLWithPath: inodeAppPath)
-            let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
-            let sem = DispatchSemaphore(value: 0)
-            NSWorkspace.shared.openApplication(at: url, configuration: cfg) { _, _ in sem.signal() }
-            _ = sem.wait(timeout: .now() + 6)
-            usleep(2_500_000)
-            app = findINodeApp()
-        }
-        guard let running = app else { return nil }
-        // 唤起已有窗口
+    private static func processRunning(_ name: String) -> Bool {
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        p.arguments = ["-a", inodeAppPath]
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-x", name]
+        p.standardOutput = Pipe()
+        p.standardError = Pipe()
         try? p.run()
         p.waitUntilExit()
-        running.activate(options: [.activateAllWindows])
-        usleep(700_000)
-        if inodeHasDialog(pid: running.processIdentifier) {
-            postKey(53)
-            usleep(600_000)
-            let p2 = Process()
-            p2.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            p2.arguments = ["-a", inodeAppPath]
-            try? p2.run()
-            p2.waitUntilExit()
-            running.activate(options: [.activateAllWindows])
-            usleep(600_000)
-        }
-        for _ in 0..<8 {
-            if let rect = inodeWindowBounds(pid: running.processIdentifier) { return rect }
-            usleep(300_000)
-        }
-        return nil
+        return p.terminationStatus == 0
     }
 
-    static func postClick(_ point: CGPoint) {
-        let src = CGEventSource(stateID: .hidSystemState)
-        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(120_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
-        usleep(70_000)
-        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+    private static func buildINodeAuthPayload(coid: String, kv: [String: String], plainPw: [UInt8]) -> [UInt8]? {
+        guard let cid = Int32(coid), plainPw.count < 127 else { return nil }
+        var p = [UInt8](repeating: 0, count: 0xeaf)
+        // 外层 12 字节负载头：innerType=1（启动）、connId、结构体长度 0xea0
+        putI32LE(&p, 0, 1)
+        putI32LE(&p, 4, cid)
+        putI32LE(&p, 8, 0xea0)
+        // _SslvpnUser 结构体起始偏移 S = 12
+        let S = 12
+        putI32LE(&p, S + 0x00, 7000)
+        putI32LE(&p, S + 0x04, cid)
+        putI32LE(&p, S + 0x10, 1)
+        putStr(&p, S + 0x14, kv["USER_NAME"] ?? "", 0x7f)
+        for (i, b) in plainPw.enumerated() { p[S + 0x95 + i] = b }
+        putI32LE(&p, S + 0x118, 1)
+        putI32LE(&p, S + 0x11c, 0)
+        putI32LE(&p, S + 0x124, Int32(kv["REMOTEIP"] ?? "0") ?? 0)
+        putI32LE(&p, S + 0x128, Int32(kv["REMOTEPOTR"] ?? "10444") ?? 10444)
+        putI32LE(&p, S + 0x12c, Int32(kv["REAUTHINTERVAL"] ?? "0") ?? 0)
+        putI32LE(&p, S + 0x130, Int32(kv["REAUTHTIMES"] ?? "0") ?? 0)
+        putI32LE(&p, S + 0x134, Int32(kv["DOMAINID"] ?? "-1") ?? -1)
+        // DOMAINNAME (S+0x138) 保持空串：网关不下发域列表时非空会触发 qryVpnPara 失败
+        putI32LE(&p, S + 0x1b8, Int32(kv["AUTHTYPE"] ?? "15") ?? 15)
+        putStr(&p, S + 0x1bc, kv["AUTHNAME"] ?? "RADIUS", 0x40)
+        // AuthProto = 1（官方默认协议版本，0 会导致 TLS 握手 tlsv1 alert protocol version）
+        putI32LE(&p, S + 0x94c, 1)
+
+        let gw = (kv["STRREMOTEIP"] ?? "").components(separatedBy: ":").first ?? ""
+        let host = (kv["STRREMOTEHOST"].map { $0.isEmpty ? gw : $0 }) ?? gw
+        putStr(&p, 0x430, host, 128)
+        putStr(&p, 0x4b0, gw, 64)
+        return p
     }
 
-    static func inodeConnectButtonPoint(_ b: CGRect) -> CGPoint {
-        return CGPoint(x: b.minX + b.width * 0.49, y: b.minY + b.height * 0.722)
-    }
-
-    static func inodeSceneTabPoint(_ b: CGRect, index: Int, count: Int) -> CGPoint {
-        let n = CGFloat(max(count, 1))
-        return CGPoint(x: b.minX + b.width * (CGFloat(index) + 0.5) / n, y: b.minY + b.height * 0.20)
-    }
-
+    /// 无界面原生连接/切换 iNode 场景（内核自动先断旧场景再连新场景）
     static func switchINode(to scene: INodeScene, scenes: [INodeScene]) -> Bool {
-        guard AXIsProcessTrusted() else {
-            log("辅助功能未授权")
+        guard FileManager.default.fileExists(atPath: inodeNpipePath) && processRunning("AuthenMngService") else {
+            log("iNode 后台服务 AuthenMngService 未运行（请确认已安装 iNode 且系统守护服务已启动）")
             return false
         }
-        guard let b = ensureINodeWindow() else {
-            log("找不到 iNode 窗口")
+        let st0 = iNodeStatus()
+        if st0.connected && st0.coid == scene.coid {
+            log("iNode 已连接到 \(scene.name)")
+            return true
+        }
+        let kv = readICNF(coid: scene.coid)
+        guard !kv.isEmpty, let enc = kv["PASSWORD"], !enc.isEmpty, let pw = decryptINodePassword(enc) else {
+            log("读取或解密 iNode 配置失败：\(scene.name)（\(scene.coid).icnf）")
             return false
         }
-        let st = iNodeStatus()
-        if st.connected {
-            if st.coid == scene.coid {
-                log("iNode 已连接到 \(scene.name)")
-                return true
-            }
-            log("断开当前 iNode 连接…")
-            postClick(inodeConnectButtonPoint(b))
-            let deadline = Date().addingTimeInterval(8)
-            while Date() < deadline {
-                usleep(400_000)
-                if !iNodeStatus().connected { break }
-            }
-            if iNodeStatus().connected {
-                log("iNode 断开失败")
-                return false
-            }
+        guard let payload = buildINodeAuthPayload(coid: scene.coid, kv: kv, plainPw: pw) else {
+            log("构造 iNode 认证负载失败")
+            return false
         }
-        // 重新确保窗口在最前
-        guard let b2 = ensureINodeWindow() else { return false }
-        let tabPt = inodeSceneTabPoint(b2, index: scene.index, count: scenes.count)
-        log("点击场景「\(scene.name)」")
-        postClick(tabPt)
-        usleep(700_000)
-        log("点击连接")
-        postClick(inodeConnectButtonPoint(b2))
-        let deadline = Date().addingTimeInterval(25)
+        log("无界面发送 iNode 连接指令：\(scene.name)（coid=\(scene.coid)，无需启动官方窗口）")
+        guard sendINodeNpipe(msgId: 5, payload: payload) else { return false }
+
+        guard let cid = Int(scene.coid) else { return false }
+        var sawActive = false
+        let deadline = Date().addingTimeInterval(30)
         while Date() < deadline {
             usleep(500_000)
-            let s = iNodeStatus()
-            if s.connected && s.coid == scene.coid {
-                log("iNode 已连接：\(scene.name)")
-                return true
+            if let v = inodeUdpState(coid: cid) {
+                if v == 2 {
+                    log("iNode 已连接（内核直控）：\(scene.name)")
+                    return true
+                }
+                if v != 1 { sawActive = true }
+                // 已进入连接流程后又回到空闲 1，说明网关拒绝或握手失败，提前报错
+                if v == 1 && sawActive {
+                    log("iNode 连接被网关拒绝或认证失败：\(scene.name)")
+                    return false
+                }
             }
         }
-        if let app = findINodeApp() { dismissINodeDialogs(pid: app.processIdentifier) }
-        log("iNode 连接超时或失败：\(scene.name)")
+        log("iNode 连接超时：\(scene.name)")
         return false
     }
 
+    /// 无界面断开 iNode 当前连接
     static func disconnectINode() -> Bool {
-        guard AXIsProcessTrusted() else { log("辅助功能未授权"); return false }
-        guard let b = ensureINodeWindow() else { log("找不到 iNode 窗口"); return false }
+        let scenes = loadINodeScenes()
         let st = iNodeStatus()
-        if !st.connected { log("iNode 尚未连接"); return true }
-        postClick(inodeConnectButtonPoint(b))
-        let deadline = Date().addingTimeInterval(8)
+        if !st.connected {
+            // 确认没有处于连接中/断开中的场景
+            let busy = scenes.contains { s in Int(s.coid).flatMap { inodeUdpState(coid: $0) }.map { $0 != 1 } ?? false }
+            if !busy {
+                log("iNode 尚未连接")
+                return true
+            }
+        }
+        guard FileManager.default.fileExists(atPath: inodeNpipePath) && processRunning("AuthenMngService") else {
+            log("iNode 后台服务未运行")
+            return false
+        }
+        log("无界面发送 iNode 断开指令…")
+        for s in scenes {
+            if let cid = Int32(s.coid) {
+                var p = [UInt8](repeating: 0, count: 16)
+                putI32LE(&p, 0, 3)  // innerType = 3（登出）
+                putI32LE(&p, 4, cid)
+                _ = sendINodeNpipe(msgId: 5, payload: p)
+            }
+        }
+        let deadline = Date().addingTimeInterval(12)
         while Date() < deadline {
             usleep(400_000)
-            if !iNodeStatus().connected { log("iNode 已断开"); return true }
+            if !iNodeStatus().connected {
+                let busy = scenes.contains { s in Int(s.coid).flatMap { inodeUdpState(coid: $0) }.map { $0 == 0 } ?? false }
+                if !busy {
+                    log("iNode 已断开")
+                    return true
+                }
+            }
         }
-        log("iNode 断开超时")
-        return false
+        return !iNodeStatus().connected
     }
 
     // MARK: UniVPN 配置与状态

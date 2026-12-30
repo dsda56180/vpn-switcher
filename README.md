@@ -7,7 +7,10 @@
 
 - **只跑内核，不跑界面**：直接通过本地 socket RPC 驱动厂家自身的 `UniVPNCS` 内核，无官方 UI、无内存注入、无 Hook。
 - **UniVPN 多项目原地切换**：多个项目配置之间点击一次即可切换（同一时刻只在线一个 UniVPN 项目，避免路由冲突），实测切换约 10–15 秒，全程内核进程复用。
-- **与 iNode 同时在线**：iNode 走它自己的官方服务/客户端（Windows 下 iNode 后台服务常驻，Mac 下独立进程），切换器只负责显示 iNode 状态并提供打开客户端入口，绝不干扰 iNode 连接。
+- **与 iNode 同时在线**：
+  - **macOS**：直接通过 iNode 本地命名管道协议（`/tmp/iNode/iNodeCmn`）向系统后台认证服务 `AuthenMngService` 发送连接/切换/登出指令，并用本机 UDP `50001` 查询实时状态。**完全不需要启动 iNode 官方界面（`iNodeTray`）**，不模拟鼠标点击窗口，**也不需要辅助功能权限或管理员密码**；场景密码在内存中调用 iNode 自带 `libiNodeUtility.dylib` 的导出函数解密，不落盘、不外传。
+  - **Windows**：显示 iNode 状态并提供打开官方客户端入口（Windows 下 iNode 后台服务常驻）。
+  - 注意共存网段：如果某个 UniVPN 项目下发的内网路由/IP 与 iNode 隧道网段重叠（例如两边都分配 `10.0.6.0/24`），两边都会连上但重叠网段路由会冲突；选择网段互不重叠的 UniVPN 项目（例如 `192.168.x.x` 地址池的项目）即可与 iNode 同时稳定在线。
 - **安装包已集成厂家内核二进制**：没有安装官方 UniVPN 的机器，只要安装一次内核服务（Windows）或执行 `.pkg`（macOS）即可使用，无需安装厂家完整客户端。
 - **跨平台配置备份互导**：支持导出/导入配置 zip（`sysconfig.ini` + `key.ini` + `config/*.ini`），Windows 的 GB18030 编码与 macOS 的 UTF-8 编码自动转换。
 - **自带隐私清理**：安装包只带出厂空白模板，绝不包含任何个人账号、密码密文或公司网关配置；账号配置来自你自己本机已有配置或自行导入的备份 zip。
@@ -34,7 +37,7 @@
 1. 下载 `.pkg` 并双击安装（安装过程会请求一次系统管理员密码，用于把厂家内核以安全权限安装到 `/usr/local/libexec/univpn-core`）。
 2. 打开 `VPN切换器.app`（如提示未签名，可在“系统设置 → 隐私与安全性”中允许打开），顶部菜单栏出现图标。
 3. 第一次使用：菜单中选择 **导入配置**（导入之前用官方 UniVPN 或从 Windows 切换器导出的配置 zip），或在菜单中选择已识别出的本地配置项目。
-4. 菜单内同时显示 iNode 状态并可快速打开官方 iNode 客户端；两者互不抢占。
+4. macOS 菜单内可直接一键连接/切换/断开 iNode 场景（无界面内核直控）；两者互不抢占，可同时在线。
 
 ## 命令行用法
 
@@ -52,8 +55,8 @@ VPNSwitcher.exe --disconnect             优雅登出并回收内核与占位进
 vpnctl --status                 查看 iNode 场景、UniVPN 状态与所有会话列表
 vpnctl --uni 4                  按序号或配置名或用户名连接 UniVPN（例如 --uni 4 或 --uni 广州.ini）
 vpnctl --uni-disconnect         优雅断开 UniVPN 并退出内核
-vpnctl --inode <场景名>          连接指定 iNode 场景（场景名可用 --status 查看）
-vpnctl --inode-disconnect       断开 iNode
+vpnctl --inode <场景名|coid>    连接指定 iNode 场景（内核直控，无需官方窗口/菜单栏 App 常驻，约 4–5 秒上线）
+vpnctl --inode-disconnect       断开 iNode（无界面直控）
 ```
 另外绿色版 zip 内 App 的 `Contents/Resources/vpnctl` 也可直接使用。
 
