@@ -168,6 +168,14 @@ public class TrayAppContext : ApplicationContext
         importItem.Click += (s, e) => ImportBackup();
         _menu.Items.Add(importItem);
 
+        _menu.Items.Add(new ToolStripSeparator());
+        var addUniItem = new ToolStripMenuItem("新增 UniVPN 项目…") { Enabled = !_busy };
+        addUniItem.Click += (s, e) => ShowAddConnectionForm("uni");
+        _menu.Items.Add(addUniItem);
+        var addINodeItem = new ToolStripMenuItem("新增 iNode 场景…") { Enabled = !_busy };
+        addINodeItem.Click += (s, e) => ShowAddConnectionForm("inode");
+        _menu.Items.Add(addINodeItem);
+
         var autoItem = new ToolStripMenuItem("开机自动启动") { Checked = IsAutoStartEnabled() };
         autoItem.Click += (s, e) => ToggleAutoStart(autoItem.Checked = !autoItem.Checked);
         _menu.Items.Add(autoItem);
@@ -223,6 +231,62 @@ public class TrayAppContext : ApplicationContext
                 _busy = false;
                 UiInvoke(RefreshMenuInternal);
             }
+        });
+        return tcs.Task;
+    }
+
+    public void ShowAddConnectionForm(string kind)
+    {
+        try
+        {
+            using var f = new AddConnectionForm(kind, (k, n, g, u, p) => AddConnectionAsync(k, n, g, u, p));
+            f.ShowDialog();
+            if (f.DialogResult == DialogResult.OK)
+                ShowBalloon("新增连接成功", _lastNotice);
+            RefreshMenuInternal();
+        }
+        catch (Exception ex)
+        {
+            ShowBalloon("新增连接异常", ex.Message);
+        }
+    }
+
+    public Task<string> AddConnectionAsync(string kind, string name, string gateway, string user, string password)
+    {
+        var tcs = new TaskCompletionSource<string>();
+        if (_busy)
+        {
+            tcs.SetResult("ERR: 正在执行另一个连接操作，请稍后再试");
+            return tcs.Task;
+        }
+        _busy = true;
+        _lastNotice = kind == "inode" ? "正在新增 iNode 场景…" : "正在新增 UniVPN 项目…";
+        UiInvoke(RefreshMenuInternal);
+        Task.Run(() =>
+        {
+            string msg;
+            bool ok = false;
+            try
+            {
+                if (kind == "inode")
+                {
+                    var r = INodeConnectionAdder.Add(name, gateway, user, password);
+                    ok = r.ok; msg = r.msg;
+                }
+                else
+                {
+                    msg = _mgr.AddSession(name, gateway, user, password, true, line => { _lastNotice = line; });
+                    ok = msg.StartsWith("已");
+                }
+            }
+            catch (Exception ex)
+            {
+                ok = false; msg = ex.Message;
+            }
+            _lastNotice = msg;
+            _busy = false;
+            tcs.SetResult((ok ? "OK: " : "ERR: ") + msg);
+            UiInvoke(RefreshMenuInternal);
         });
         return tcs.Task;
     }
@@ -363,6 +427,14 @@ public class TrayAppContext : ApplicationContext
                 return await DoConnectAsync(cmd.Substring(8).Trim().Trim('"'));
             if (cmd.StartsWith("DISCONNECT", StringComparison.OrdinalIgnoreCase))
                 return await DoDisconnectAsync();
+            if (cmd.StartsWith("ADD_CONN ", StringComparison.OrdinalIgnoreCase))
+            {
+                string b64 = cmd.Substring(9).Trim();
+                byte[] raw = Convert.FromBase64String(b64);
+                var req = System.Text.Json.JsonSerializer.Deserialize<AddConnectionRequest>(System.Text.Encoding.UTF8.GetString(raw));
+                if (req == null) return "ERR: 请求格式错误";
+                return await AddConnectionAsync(req.Kind, req.Name, req.Gateway, req.User, req.Password);
+            }
             return "ERR: 未知命令";
         }
         catch (Exception ex) { return "ERR: " + ex.Message; }

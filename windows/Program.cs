@@ -28,7 +28,16 @@ static class Program
             while (true) { Thread.Sleep(60000); }
         }
 
-        string[] cliFlags = { "--cli", "--list", "--status", "--connect", "--disconnect", "--help", "-h" };
+        if (args.Length >= 3 && args[0] == "--elevated-add-inode")
+        {
+            string msg = INodeConnectionAdder.PerformElevatedWrite(args[1]);
+            bool ok = msg.StartsWith("OK:", StringComparison.Ordinal);
+            var res = new AddConnectionResult { Ok = ok, Message = ok ? msg.Substring(3) : msg };
+            try { System.IO.File.WriteAllText(args[2], System.Text.Json.JsonSerializer.Serialize(res), new UTF8Encoding(false)); } catch { }
+            return ok ? 0 : 1;
+        }
+
+        string[] cliFlags = { "--cli", "--list", "--status", "--connect", "--disconnect", "--add-uni", "--add-inode", "--help", "-h" };
         if (args.Length > 0 && Array.IndexOf(cliFlags, args[0]) >= 0)
         {
             return CliRunner.Run(args);

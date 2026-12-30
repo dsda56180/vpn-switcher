@@ -11,4 +11,7 @@
     <Description>Headless multi-profile UniVPN switcher with iNode coexistence</Description>
     <InvariantGlobalization>false</InvariantGlobalization>
   </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="nativehelper\**\*.cs" />
+  </ItemGroup>
 </Project>

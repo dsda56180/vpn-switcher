@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -482,6 +483,297 @@ public class UniVpnManager
                 BusyText = "";
             }
         }
+    }
+
+    /// <summary>
+    /// 新增 UniVPN 连接：写网关 ini + 占空 Session 槽位，调用厂家 CS 的 rpc(9,3) 加密明文密码生成 ProfileInfo。
+    /// 失败自动回滚 ini 与网关文件；若借用已有内核会话保存则不影响当前隧道。
+    /// </summary>
+    public string AddSession(string name, string gateway, string user, string password, bool autoLogin = true, Action<string> log = null)
+        {
+            log = log ?? (_ => { });
+            name = (name ?? "").Trim();
+            gateway = (gateway ?? "").Trim();
+            user = (user ?? "").Trim();
+            if (name.Length == 0 || gateway.Length == 0 || user.Length == 0 || string.IsNullOrEmpty(password))
+                throw new ArgumentException("名称、网关、用户名、密码均不能为空");
+            if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || name.Contains(".."))
+                throw new ArgumentException("项目名称包含非法字符");
+
+            string cfgDir = UniProfile.FindUserConfigDir();
+            string csDir = ResolveCsUserDir(cfgDir);
+            log($"本地配置目录：{cfgDir}；CS 内核配置目录：{csDir}");
+
+            var existNames = UniProfile.LoadProfiles().Select(p => p.ProfileName).ToList();
+            string csSys = Path.Combine(csDir, "sysconfig.ini");
+            string localSys = Path.Combine(cfgDir, "sysconfig.ini");
+            byte[] csOrigBytes = File.Exists(csSys) ? File.ReadAllBytes(csSys) : null;
+            string csOrig = csOrigBytes != null ? UniProfile.Gbk.GetString(csOrigBytes) : "";
+
+            // 同时检查 CS 内核 ini 内是否已有同名项目
+            foreach (Match m in Regex.Matches(csOrig, @"(?m)^\s*ProfileName\s*=\s*([^\r\n]+)"))
+            {
+                string pn = m.Groups[1].Value.Trim();
+                if (pn.Length > 0 && string.Equals(pn, name + ".ini", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException($"已存在同名 UniVPN 项目「{name}」");
+            }
+            if (existNames.Any(n => string.Equals(Path.GetFileNameWithoutExtension(n), name, StringComparison.OrdinalIgnoreCase)))
+                throw new ArgumentException($"已存在同名 UniVPN 项目「{name}」");
+
+            // 选一个空闲 Session 槽位（CS 内核与本地共用同一槽位号，便于按名/按槽位一致加载）
+            int slot = FindFreeSessionSlot(csOrig, csDir);
+
+            string connName = name + ".ini";
+            string profileBody = BuildSessionBlock(slot, connName, user, password, gateway, autoLogin);
+            string updatedCs = UpsertSessionBlock(csOrig, slot, profileBody);
+
+            // 先写厂家网关 ini 到 CS 配置目录与临时 config
+            string csCfgIni = Path.Combine(csDir, "config", connName);
+            Directory.CreateDirectory(Path.Combine(csDir, "config"));
+            byte[] gwBytes = BuildGatewayIniFromTemplate(cfgDir, gateway);
+            File.WriteAllBytes(csCfgIni, gwBytes);
+            File.WriteAllBytes(csSys, UniProfile.Gbk.GetBytes(updatedCs));
+
+            CoreSession tempSession = null;
+            try
+            {
+                
+                if (_session == null || _session.Closed)
+                {
+                    log("内核未运行，按标准链路临时拉起内核（含用户令牌占位）…");
+                    EnsureKernelReady(log);
+                    System.Threading.Thread.Sleep(1500);
+                    tempSession = new CoreSession(InstallPath);
+                    System.Threading.Thread.Sleep(1000);
+                }
+                CoreSession s = tempSession ?? _session;
+
+                // 模块 9 全局初始化（部分版本需先调用；已初始化返回错误码不影响后续）
+                try { var r2 = s.Rpc(9, 2, Array.Empty<byte>(), 8); log($"内核全局初始化(9,2)返回：{(r2.h != null && r2.h.Length > 4 ? "0x" + r2.h[4].ToString("x") : "?")}"); }
+                catch (Exception ex) { log("内核全局初始化(9,2)跳过：" + ex.Message); }
+
+                // Windows CS(10781.19) Rpc(9,3) 会话凭据写入包结构（逆向自 0x42eaa0 + 0x49f9a0 字节序翻转）：
+                // [0],[4],[8] 三个 int32 由内核入口做 bswap，故按大端写入：RemPwd 在偏移 4、AutoLogin 在偏移 8；
+                // LastLoginAddr 偏移 0x0c(12)、ProfileName 偏移 0x9c(156)、ProfileUser 偏移 0x121(289)、明文密码 偏移 0x221(545)。
+                byte[] b = new byte[808];
+                putBE32(b, 0, 1);                     // ConnectType / SSL = 1
+                putBE32(b, 4, 1);                     // RemPwd = 1（为 1 内核才加密保存密码）
+                putBE32(b, 8, autoLogin ? 1 : 0);     // AutoLogin
+                WriteStrGbk(b, 0x0c, 140, GatewayHostOnly(gateway));
+                WriteStrGbk(b, 0x9c, 128, connName);
+                WriteStrGbk(b, 0x121, 128, user);
+                WriteStrGbk(b, 0x221, 120, password);
+
+                log($"发送会话凭据加密请求 (9,3)（槽位 Session{slot}）…");
+
+                var r = s.Rpc(9, 3, b, 25);
+                log($"完整返回头：{string.Join(",", r.h ?? Array.Empty<uint>())} bodyLen={(r.b != null ? r.b.Length : -1)}");
+                log($"内核返回码：{(r.h != null && r.h.Length > 4 ? "0x" + r.h[4].ToString("x") : "?")}");
+                if (r.h == null || r.h.Length < 5 || r.h[4] != 0xd0004)
+                    throw new InvalidOperationException($"写入会话配置(9,3)返回非预期值 0x{(r.h != null && r.h.Length > 4 ? r.h[4].ToString("x") : "0")}");
+
+                // 等待并校验 CS 内核落盘的 sysconfig.ini 中目标槽位 ProfileInfo 非空
+                string csNow = "";
+                string encProfileInfo = "";
+                for (int i = 0; i < 20; i++)
+                {
+                    System.Threading.Thread.Sleep(250);
+                    csNow = UniProfile.Gbk.GetString(File.ReadAllBytes(csSys));
+                    Match m = Regex.Match(csNow, @"(?ms)^\[Session" + slot + @"\]\s*\r?\n.*?(?=^\[|\z)");
+                    if (m.Success)
+                    {
+                        Match pi = Regex.Match(m.Value, @"ProfileInfo\s*=\s*([0-9A-Fa-f]+)");
+                        if (pi.Success && pi.Groups[1].Value.Length >= 16)
+                        {
+                            encProfileInfo = pi.Groups[1].Value;
+                            break;
+                        }
+                    }
+                }
+                if (encProfileInfo.Length == 0)
+                    throw new InvalidOperationException("内核未在 sysconfig.ini 生成 ProfileInfo（请检查槽位或内核版本）");
+                log($"密码已由厂家内核加密写入 ProfileInfo（{encProfileInfo.Length} 位十六进制）。");
+
+                // 将内核更新后的 Session 槽位原样镜像到切换器列表读取的本地 sysconfig.ini
+                if (!string.Equals(Path.GetFullPath(csSys), Path.GetFullPath(localSys), StringComparison.OrdinalIgnoreCase))
+                {
+                    Match cm = Regex.Match(csNow, @"(?ms)^\[Session" + slot + @"\]\s*\r?\n.*?(?=^\[|\z)");
+                    string localTxt = File.Exists(localSys) ? UniProfile.Gbk.GetString(File.ReadAllBytes(localSys)) : "";
+                    localTxt = UpsertSessionBlock(localTxt, slot, cm.Value.TrimEnd('\r', '\n'));
+                    File.WriteAllBytes(localSys, UniProfile.Gbk.GetBytes(localTxt));
+                    string localCfgIni = Path.Combine(cfgDir, "config", connName);
+                    Directory.CreateDirectory(Path.Combine(cfgDir, "config"));
+                    File.WriteAllBytes(localCfgIni, gwBytes);
+                }
+                log($"新增成功：{name}（已保存加密密码，随时可一键连接）");
+                return "已新增 UniVPN 项目「" + name + "」";
+            }
+            catch
+            {
+                // 回滚 CS 内核 ini 与新建的配置文件
+                try { if (csOrigBytes != null) File.WriteAllBytes(csSys, csOrigBytes); } catch { }
+                try { if (File.Exists(csCfgIni)) File.Delete(csCfgIni); } catch { }
+                throw;
+            }
+            finally
+            {
+                if (tempSession != null)
+                {
+                    // 仅关闭控制 socket 让内核自行优雅退出；4 秒后回收我们启动的占位进程
+                    try { tempSession.Dispose(); } catch { }
+                    System.Threading.Tasks.Task.Run(async () => { await System.Threading.Tasks.Task.Delay(4000); StopHolderIfOurs(); });
+                }
+            }
+        }
+
+        private static string GatewayHostOnly(string gw)
+        {
+            var m = Regex.Match(gw ?? "", @"^[^:/\s]+");
+            return m.Success ? m.Value : (gw ?? "").Trim();
+        }
+
+        private static void putBE32(byte[] b, int off, int val)
+        {
+            uint v = unchecked((uint)val);
+            b[off] = (byte)(v >> 24); b[off + 1] = (byte)(v >> 16); b[off + 2] = (byte)(v >> 8); b[off + 3] = (byte)v;
+        }
+
+        private static byte[] BuildGatewayIniFromTemplate(string cfgDir, string gateway)
+        {
+            string host = GatewayHostOnly(gateway);
+            int port = 443;
+            Match pm = Regex.Match(gateway ?? "", @"[:/](\d{2,5})$");
+            if (pm.Success) port = int.Parse(pm.Groups[1].Value);
+            foreach (var dir in new[] { Path.Combine(cfgDir, "config"), Path.Combine(ResolveCsUserDir(cfgDir), "config") })
+            {
+                if (!Directory.Exists(dir)) continue;
+                foreach (var f in Directory.GetFiles(dir, "*.ini"))
+                {
+                    try
+                    {
+                        string t = UniProfile.Gbk.GetString(File.ReadAllBytes(f));
+                        if (!Regex.IsMatch(t, @"(?m)^GatewayAddress\s*=\s*\S+")) continue;
+                        t = Regex.Replace(t, @"(?m)^(GatewayAddress\s*=\s*).*?$", "${1}" + host);
+                        t = Regex.Replace(t, @"(?m)^(GatewayPort\s*=\s*).*?$", "${1}" + port.ToString());
+                        if (Regex.IsMatch(t, @"(?m)^Description\s*="))
+                            t = Regex.Replace(t, @"(?m)^(Description\s*=\s*).*?$", "${1}" + host);
+                        return UniProfile.Gbk.GetBytes(t);
+                    }
+                    catch { }
+                }
+            }
+            string min = $"[GLOBAL]\r\nGatewayAddress={host}\r\nGatewayPort={port}\r\nTunnelMode=1\r\n";
+            return UniProfile.Gbk.GetBytes(min);
+        }
+
+        private static int FindFreeSessionSlot(string sysTxt, string csDir)
+        {
+            var used = new HashSet<int>();
+            foreach (Match m in Regex.Matches(sysTxt, @"(?m)^\[Session(\d+)\]"))
+                used.Add(int.Parse(m.Groups[1].Value));
+            // 有槽位但 ProfileName 为空的优先
+            foreach (Match m in Regex.Matches(sysTxt, @"(?ms)^\[Session(\d+)\]\s*\r?\n.*?(?=^\[|\z)"))
+            {
+                int id = int.Parse(m.Groups[1].Value);
+                Match pm = Regex.Match(m.Value, @"(?m)^\s*ProfileName\s*=\s*([^\r\n]*)");
+                string pv = pm.Success ? pm.Groups[1].Value.Trim() : "";
+                if (pv.Length == 0)
+                {
+                    // 排除多行续写造成的误判：ProfileName 同行右侧为空即视为空槽位
+                    if (Regex.IsMatch(m.Value, @"(?m)^ProfileName\s*=\s*(\r?$|$)")) return id;
+                }
+            }
+            for (int i = 0; i < 128; i++) if (!used.Contains(i)) return i;
+            throw new InvalidOperationException("Session 槽位已满");
+        }
+
+        private static string BuildSessionBlock(int slot, string connName, string user, string password, string gateway, bool autoLogin)
+        {
+            // 初始占位块（RemPwd/ProfileInfo 由随后 Rpc(9,3) 让厂家内核覆写）
+            return "[Session" + slot + "]\r\n" +
+                   "ConnectType = 1\r\n" +
+                   "ProfileName = " + connName + "\r\n" +
+                   "ProfileUser = " + user + "\r\n" +
+                   "ProfileInfo = \r\n" +
+                   "LastLoginAddr = " + GatewayHostOnly(gateway) + "\r\n" +
+                   "RemPwd = 1\r\n" +
+                   "AutoLogin = " + (autoLogin ? "1" : "0") + "\r\n";
+        }
+
+        private static string UpsertSessionBlock(string sysTxt, int slot, string newBlock)
+        {
+            string header = $"[Session{slot}]";
+            var lines = sysTxt.Replace("\r\n", "\n").Split('\n');
+            int start = -1, end = -1;
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string t = lines[i].Trim();
+                if (t.StartsWith("[") && t.EndsWith("]"))
+                {
+                    if (string.Equals(t, header, StringComparison.OrdinalIgnoreCase)) { start = i; continue; }
+                    if (start >= 0 && i > start) { end = i; break; }
+                }
+            }
+            if (start >= 0 && end < 0) end = lines.Length;
+            var newLines = newBlock.Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
+            if (start >= 0)
+            {
+                var result = new List<string>();
+                for (int i = 0; i < start; i++) result.Add(lines[i]);
+                result.AddRange(newLines);
+                for (int i = end; i < lines.Length; i++) result.Add(lines[i]);
+                return string.Join("\r\n", result).TrimEnd('\r', '\n') + "\r\n";
+            }
+            else
+            {
+                return sysTxt.TrimEnd('\r', '\n') + "\r\n" + string.Join("\r\n", newLines) + "\r\n";
+            }
+        }
+
+        private static string ResolveCsUserDir(string fallbackCfgDir)
+        {
+            try
+            {
+                string up = Environment.GetEnvironmentVariable("USERPROFILE") ?? "";
+                string upDir = Path.Combine(up, "AppData", "Roaming", "UniVPN");
+                string defDir = Path.Combine("C:\\Users", Environment.UserName, "AppData", "Roaming", "UniVPN");
+                string bestDir = fallbackCfgDir;
+                DateTime bestTime = DateTime.MinValue;
+                foreach (var c in new[] { upDir, defDir, fallbackCfgDir })
+                {
+                    if (string.IsNullOrEmpty(c) || !Directory.Exists(Path.Combine(c, "log"))) continue;
+                    foreach (var f in Directory.GetFiles(Path.Combine(c, "log"), "UniVPN_UniVPNCS_*.log"))
+                    {
+                        DateTime wt = File.GetLastWriteTime(f);
+                        string txt;
+                        try { txt = File.ReadAllText(f, Encoding.Default); } catch { continue; }
+                        var ms = Regex.Matches(txt, @"UserPath:\s*([^\r\n]+)");
+                        if (ms.Count > 0)
+                        {
+                            string dir = ms[ms.Count - 1].Groups[1].Value.Trim();
+                            if (Directory.Exists(dir) && File.Exists(Path.Combine(dir, "sysconfig.ini")) && wt >= bestTime)
+                            { bestTime = wt; bestDir = dir; }
+                        }
+                    }
+                }
+                if (bestTime == DateTime.MinValue && Directory.Exists(upDir) && File.Exists(Path.Combine(upDir, "sysconfig.ini")))
+                    bestDir = upDir;
+                return bestDir;
+            }
+            catch { return fallbackCfgDir; }
+        }
+
+private static void WriteStrGbk(byte[] b, int off, int maxLen, string s)
+    {
+        byte[] data = UniProfile.Gbk.GetBytes(s ?? "");
+        int n = Math.Min(maxLen - 1, data.Length);
+        Array.Clear(b, off, maxLen);
+        Array.Copy(data, 0, b, off, n);
+    }
+
+    private void RefreshProfilesAfterAdd()
+    {
+        // 预留：通知列表刷新（界面每次打开菜单都会重新读取 UniProfile.LoadProfiles）
     }
 
     public string Disconnect()

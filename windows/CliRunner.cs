@@ -49,6 +49,21 @@ static class CliRunner
                     }
                     return 0;
 
+                case "--add-uni":
+                case "--add-inode":
+                    if (args.Length < 5)
+                    {
+                        Console.WriteLine($"用法: VPNSwitcher.exe {sub} <名称> <网关[:端口]> <用户名> <密码|->");
+                        return 2;
+                    }
+                    string pw = args[4];
+                    if (pw == "-") pw = Console.In.ReadToEnd().TrimEnd('\r', '\n');
+                    return AddViaTray(new AddConnectionRequest
+                    {
+                        Kind = sub == "--add-inode" ? "inode" : "uni",
+                        Name = args[1], Gateway = args[2], User = args[3], Password = pw
+                    });
+
                 case "--connect":
                     string sel = args.Length >= 2 ? args[1] : "";
                     return ConnectViaTray(sel);
@@ -72,6 +87,8 @@ static class CliRunner
                     Console.WriteLine("  VPNSwitcher.exe --connect <名称或序号>         连接/切换项目（自动拉起托盘）");
                     Console.WriteLine("  VPNSwitcher.exe --disconnect                  断开 UniVPN");
                     Console.WriteLine("  VPNSwitcher.exe --status                      查看 UniVPN 与 iNode 状态");
+                    Console.WriteLine("  VPNSwitcher.exe --add-uni <名称> <网关> <账号> <密码|->   直接新增 UniVPN 项目");
+                    Console.WriteLine("  VPNSwitcher.exe --add-inode <名称> <网关> <账号> <密码|-> 直接新增 iNode 场景（会弹 UAC 授权）");
                     Console.WriteLine("  VPNSwitcher.exe                              启动菜单栏托盘切换器");
                     return sub == "--help" || sub == "-h" ? 0 : 1;
             }
@@ -83,21 +100,44 @@ static class CliRunner
         }
     }
 
-    private static int ConnectViaTray(string selector)
+    private static bool EnsureTrayRunning()
     {
         bool trayUp = false;
         try { IpcClient.Send("STATUS", 5000); trayUp = true; } catch { }
-
         if (!trayUp)
         {
-            Process.Start(new ProcessStartInfo(Environment.ProcessPath) { UseShellExecute = false });
+            try { Process.Start(new ProcessStartInfo(Environment.ProcessPath) { UseShellExecute = false }); } catch { }
             for (int i = 0; i < 30 && !trayUp; i++)
             {
                 Thread.Sleep(400);
                 try { IpcClient.Send("STATUS", 5000); trayUp = true; } catch { }
             }
         }
-        if (!trayUp) { Console.WriteLine("切换器托盘启动失败"); return 2; }
+        return trayUp;
+    }
+
+    private static int AddViaTray(AddConnectionRequest req)
+    {
+        if (!EnsureTrayRunning()) { Console.WriteLine("切换器托盘启动失败"); return 2; }
+        try
+        {
+            string json = System.Text.Json.JsonSerializer.Serialize(req);
+            string b64 = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(json));
+            string resp = IpcClient.Send("ADD_CONN " + b64, 240000);
+            bool ok = resp != null && resp.StartsWith("OK:", StringComparison.Ordinal);
+            Console.WriteLine(ok ? resp.Substring(3) : resp);
+            return ok ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("新增连接失败：" + ex.Message);
+            return 2;
+        }
+    }
+
+    private static int ConnectViaTray(string selector)
+    {
+        if (!EnsureTrayRunning()) { Console.WriteLine("切换器托盘启动失败"); return 2; }
 
         string resp = IpcClient.Send("CONNECT " + selector, 180000);
         Console.WriteLine(resp);

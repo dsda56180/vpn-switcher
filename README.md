@@ -13,10 +13,10 @@
   - 注意共存网段：如果某个 UniVPN 项目下发的内网路由/IP 与 iNode 隧道网段重叠（例如两边都分配 `10.0.6.0/24`），两边都会连上但重叠网段路由会冲突；选择网段互不重叠的 UniVPN 项目（例如 `192.168.x.x` 地址池的项目）即可与 iNode 同时稳定在线。
 - **安装包已集成厂家内核二进制**：没有安装官方 UniVPN 的机器，只要安装一次内核服务（Windows）或执行 `.pkg`（macOS）即可使用，无需安装厂家完整客户端。
 - **跨平台配置备份互导**：支持导出/导入配置 zip（`sysconfig.ini` + `key.ini` + `config/*.ini`），Windows 的 GB18030 编码与 macOS 的 UTF-8 编码自动转换。
-- **直接在切换器中新增连接（macOS）**：不用打开官方客户端界面，就能在菜单栏切换器里新增 **UniVPN 项目** 或 **iNode 场景**。
+- **直接在切换器中新增连接（macOS 与 Windows 均支持）**：不用打开官方客户端界面，就能在菜单栏/托盘切换器里新增 **UniVPN 项目** 或 **iNode 场景**。
   - **UniVPN**：自动写网关 `config/*.ini` 与会话槽位，密码通过厂家内核 `UniVPNCS` 官方接口加密成 `ProfileInfo` 落盘（全程不在磁盘留下明文密码）；新增时若内核未在运行，保存后会自动退出内核不驻留后台。
-  - **iNode**：自动分配新场景编号 `coid`，密码调用 iNode 自带 `libiNodeUtility.dylib` 加密库写入新 `<coid>.icnf`，并更新 `locations.xml`，保存后立即可无界面连接（需本机 iNode 后台认证服务已安装运行）。
-  - Windows 托盘版本次暂未加入“新增连接”入口，可用「导入配置备份」或官方客户端先配好。
+  - **iNode（macOS）**：自动分配新场景编号 `coid`，密码调用 iNode 自带 `libiNodeUtility.dylib` 加密库写入新 `<coid>.icnf`，并更新 `locations.xml`，保存后立即可无界面连接（需本机 iNode 后台认证服务已安装运行）。
+  - **iNode（Windows）**：自动分配新场景编号 `coIdent`（`7003` 起）与 `<N>cfg.xml`，密码通过随包 32 位小组件 `INodeCrypto32.exe` 调用厂家 `inode_utility.dll`（`utl_encrpt`）加密并自校验，临时文件只保存密文；随后弹出一次 **UAC 管理员授权** 将场景写入 iNode 安装目录 `Data`（普通用户对该目录无写权限），添加后可在官方 iNode 客户端中选择该场景连接。
 
 - **自带隐私清理**：安装包只带出厂空白模板，绝不包含任何个人账号、密码密文或公司网关配置；账号配置来自你自己本机已有配置或自行导入的备份 zip。
 
@@ -36,7 +36,8 @@
 3. 双击 `VPNSwitcher.exe`（或 `启动VPN切换器.bat`）启动托盘切换器。
    - 托盘圆点变绿 = UniVPN 已连接；变灰 = 未连接。
    - 右键菜单点击任意项目即可连接或原地切换；点击带 `✔` 的当前项目即断开。
-   - 菜单内提供 **打开 iNode 客户端** 入口、`导出/导入配置备份 zip`、`开机自动启动`。
+   - 菜单内提供 **新增 UniVPN 项目… / 新增 iNode 场景…**、**打开 iNode 客户端** 入口、`导出/导入配置备份 zip`、`开机自动启动`。
+   - 新增 UniVPN 项目在表单里填名称、网关（`IP:端口` 或域名）、用户名、密码即可，密码由厂家内核加密保存；新增 iNode 场景保存时会弹一次 UAC 授权确认。
 
 ### macOS 使用步骤
 1. 下载 `.pkg` 并双击安装（安装过程会请求一次系统管理员密码，用于把厂家内核以安全权限安装到 `/usr/local/libexec/univpn-core`）。
@@ -53,7 +54,10 @@ VPNSwitcher.exe --cli --list             列出所有可用项目（Session 序�
 VPNSwitcher.exe --connect 广州           连接或切换到指定项目（支持序号、配置名、项目名、用户名；未启动托盘会自动拉起）
 VPNSwitcher.exe --status                 查看 UniVPN 和 iNode 状态
 VPNSwitcher.exe --disconnect             优雅登出并回收内核与占位进程
+VPNSwitcher.exe --add-uni <名称> <网关[:端口]> <用户名> <密码|->      直接新增 UniVPN 项目
+VPNSwitcher.exe --add-inode <名称> <网关[:端口]> <用户名> <密码|->    直接新增 iNode 场景（弹一次 UAC）
 ```
+密码参数填 `-` 从标准输入读入，例如：`echo 密码 | VPNSwitcher.exe --add-uni 新项目 vpn.example.com:10443 myuser -`。
 
 ### macOS
 `.pkg` 安装后会自动链接命令行工具 `/usr/local/bin/vpnctl`（UniVPN 控制指令通过常驻菜单栏 App 执行，隧道不会因命令结束而中断）：
