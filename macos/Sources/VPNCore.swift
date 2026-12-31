@@ -118,10 +118,17 @@ enum VPNCore {
         return inodeLogDir + "/" + last
     }
 
-    // 兜底：通过 iNodeSslvpn 日志判断 iNode 是否已连接
+    // 兜底：通过 iNodeSslvpn 日志判断 iNode 是否已连接（只读末尾 2MB，避免 debug 日志涨到几十 MB 后全文解析卡 UI）
     static func iNodeStatusFromLog() -> INodeStatus {
         var st = INodeStatus()
-        guard let path = latestINodeLogPath(), let text = readText(path) else { return st }
+        guard let path = latestINodeLogPath(),
+              let fh = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return st }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        let tailBytes: UInt64 = 512 * 1024
+        if size > tailBytes { try? fh.seek(toOffset: size - tailBytes) }
+        let data = fh.readDataToEndOfFile()
+        guard let text = String(data: data, encoding: gb18030Encoding) ?? String(data: data, encoding: .utf8) else { return st }
         var lastStart: String? = nil
         for lineSub in text.split(separator: "\n", omittingEmptySubsequences: true) {
             let line = String(lineSub)
@@ -473,13 +480,110 @@ enum VPNCore {
     }
 
     /// 无界面原生连接/切换 iNode 场景（内核自动先断旧场景再连新场景）
+    // 厂家 SSLVPN 日志增量读取器：从打开时的文件末尾往后只读新增字节，用 Latin1 无损单字节映射匹配 ASCII 关键字，
+    // 不受 GBK 多字节跨块影响，也不重复扫描几十 MB 的历史日志。
+    private final class INodeLogTail {
+        private let fd: Int32
+        private var acc = [UInt8]()
+        init?() {
+            guard let path = latestINodeLogPath() else { return nil }
+            let f = open(path, O_RDONLY)
+            guard f >= 0 else { return nil }
+            fd = f
+            _ = lseek(fd, 0, SEEK_END)
+        }
+        deinit { _ = close(fd) }
+
+        func readNew() -> String {
+            var tmp = [UInt8](repeating: 0, count: 65536)
+            while true {
+                let n = tmp.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+                if n <= 0 { break }
+                acc.append(contentsOf: tmp[0..<Int(n)])
+                if n < 65536 { break }
+            }
+            if acc.count > 2 * 1024 * 1024 { acc.removeFirst(acc.count - 1024 * 1024) }
+            return String(bytes: acc, encoding: .isoLatin1) ?? ""
+        }
+
+        func mark() {
+            _ = readNew()
+            acc.removeAll(keepingCapacity: true)
+        }
+    }
+
+    // 后台 AuthenMngService 的身份标识（PID + 启动时间），用于判断 V7 协议版本缓存是否因后台重启而失效
+    private static func inodeDaemonIdentity() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        p.arguments = ["-x", "AuthenMngService"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        guard (try? p.run()) != nil else { return nil }
+        p.waitUntilExit()
+        let pidOut = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        guard let pid = pidOut.split(separator: "\n").first.map(String.init), !pid.isEmpty else { return nil }
+        let p2 = Process()
+        p2.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p2.arguments = ["-o", "lstart=", "-p", pid]
+        let pipe2 = Pipe()
+        p2.standardOutput = pipe2
+        p2.standardError = Pipe()
+        guard (try? p2.run()) != nil else { return nil }
+        p2.waitUntilExit()
+        let ls = String(data: pipe2.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return pid + "|" + ls
+    }
+
+    private static let inodeV7CacheFile = "/tmp/vpn-switcher-inode-v7cache.txt"
+
+    private static func isINodeV7Cached(gw: String) -> Bool {
+        guard let id = inodeDaemonIdentity(),
+              let raw = try? String(contentsOfFile: inodeV7CacheFile, encoding: .utf8) else { return false }
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "\n")
+        return parts.count == 2 && parts[0] == id && parts[1] == gw
+    }
+
+    private static func saveINodeV7Cache(gw: String) {
+        guard let id = inodeDaemonIdentity() else { return }
+        try? "\(id)\n\(gw)".write(toFile: inodeV7CacheFile, atomically: true, encoding: .utf8)
+    }
+
+    private static func clearINodeV7Cache() {
+        try? FileManager.default.removeItem(atPath: inodeV7CacheFile)
+    }
+
+    // 本机 utun 上是否存在隧道 IPv4（getifaddrs 纯本地系统调用，微秒级；macOS 自带 utun 只有 IPv6 link-local）
+    private static func inodeTunnelIPv4Present() -> Bool {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0, let first = addrs else { return false }
+        defer { freeifaddrs(first) }
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let a = cur {
+            let name = String(cString: a.pointee.ifa_name)
+            if name.hasPrefix("utun"), let sa = a.pointee.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) {
+                var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                var hostBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &addr, &hostBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: hostBuf)
+                    if !ip.hasPrefix("169.254.") { return true }
+                }
+            }
+            cur = a.pointee.ifa_next
+        }
+        return false
+    }
+
     static func switchINode(to scene: INodeScene, scenes: [INodeScene]) -> Bool {
         guard FileManager.default.fileExists(atPath: inodeNpipePath) && processRunning("AuthenMngService") else {
             log("iNode 后台服务 AuthenMngService 未运行（请确认已安装 iNode 且系统守护服务已启动）")
             return false
         }
+        guard let cid = Int(scene.coid) else { return false }
         let st0 = iNodeStatus()
-        if st0.connected && st0.coid == scene.coid {
+        if st0.connected && st0.coid == scene.coid && inodeUdpState(coid: cid) == 2 && inodeTunnelIPv4Present() {
             ensureINodePoolUnblocker()
             log("iNode 已连接到 \(scene.name)")
             return true
@@ -493,36 +597,84 @@ enum VPNCore {
             log("构造 iNode 认证负载失败")
             return false
         }
-        ensureINodePoolUnblocker()
-        if let qp = buildINodeAuthParamQueryPayload(coid: scene.coid, kv: kv) {
-            log("预探测 iNode 网关协议版本（自动识别 V7/V3）：\(scene.name)")
-            _ = sendINodeNpipe(msgId: 5, payload: qp)
-            // NPIPE 多工作线程并发消费，实测探测约 0.5s 完成；稍等单例版本号就绪后再发连接，避免两条消息并发执行
-            usleep(900_000)
-        }
-        log("无界面发送 iNode 连接指令：\(scene.name)（coid=\(scene.coid)，无需启动官方窗口）")
-        guard sendINodeNpipe(msgId: 5, payload: payload) else { return false }
+        let gw = (kv["STRREMOTEIP"] ?? "").components(separatedBy: ":").first ?? ""
 
-        guard let cid = Int(scene.coid) else { return false }
-        var sawActive = false
-        // 若此前 NPIPE 线程池已有被 EAD 等待占用的线程，需要等待线程池释放（约 10s）后再执行本连接，故放宽到 60s
-        let deadline = Date().addingTimeInterval(60)
-        while Date() < deadline {
-            usleep(500_000)
-            if let v = inodeUdpState(coid: cid) {
-                if v == 2 {
-                    log("iNode 已连接（内核直控）：\(scene.name)")
-                    return true
-                }
-                if v != 1 { sawActive = true }
-                // 已进入连接流程后又回到空闲 1，说明网关拒绝或握手失败，提前报错
-                if v == 1 && sawActive {
-                    log("iNode 连接被网关拒绝或认证失败：\(scene.name)")
-                    return false
+        ensureINodePoolUnblocker()
+        // 若紧接在上一次快速断开后重连，厂家后台 StopConn 还有收尾线程在跑（status 尚未归零），
+        // 事件驱动等其回到空闲态再发连接，避免新连接被忽略或与旧 StopConn 并发冲突（正常已空闲则 0 等待）。
+        let idleDeadline = Date().addingTimeInterval(10)
+        while Date() < idleDeadline {
+            let u = inodeUdpState(coid: cid)
+            if u == nil || u == 1 { break }
+            usleep(150_000)
+        }
+        // 厂家后台在 Tunnel Build SUCCESSFULLY 后还会固定 sleep 4 秒才把状态置为 8；
+        // 这里直接增量盯「隧道建成」事件并辅以 UDP 在线状态，隧道真正就绪即返回，不再多等厂家收尾 sleep。
+        var skippedPreQuery = false
+        for round in 0..<2 {
+            let forcePreQuery = (round == 1)
+            let tail = INodeLogTail()
+            if !forcePreQuery && !gw.isEmpty && isINodeV7Cached(gw: gw) {
+                skippedPreQuery = true
+            } else if let qp = buildINodeAuthParamQueryPayload(coid: scene.coid, kv: kv) {
+                skippedPreQuery = false
+                log("预探测 iNode 网关协议版本（自动识别 V7/V3）：\(scene.name)")
+                _ = sendINodeNpipe(msgId: 5, payload: qp)
+                // 事件驱动等待探测完成（正常约 0.5s），替代原来的固定 0.9s 盲等
+                if let tail = tail {
+                    let qDeadline = Date().addingTimeInterval(3)
+                    while Date() < qDeadline {
+                        let s = tail.readNew()
+                        if s.contains("getAuthParam: the response is OK") {
+                            saveINodeV7Cache(gw: gw)
+                            break
+                        }
+                        if s.contains("qryAuthParam: failed") { break }
+                        usleep(50_000)
+                    }
+                    tail.mark()
+                } else {
+                    usleep(900_000)
                 }
             }
+
+            log("无界面发送 iNode 连接指令：\(scene.name)（coid=\(scene.coid)，无需启动官方窗口）")
+            guard sendINodeNpipe(msgId: 5, payload: payload) else { return false }
+
+            var sawActive = false
+            var tick = 0
+            let deadline = Date().addingTimeInterval(60)
+            var authRejected = false
+            while Date() < deadline {
+                usleep(200_000)
+                tick += 1
+                if let tail = tail {
+                    let s = tail.readNew()
+                    // 等厂家状态正式落定为 8（Tunnel Build SUCCESSFULLY 后还有 4s 收尾才置 8），保证紧接着断开/重连状态一致
+                    if s.contains("start connection success.status = 8.") && inodeTunnelIPv4Present() {
+                        log("iNode 已连接（内核直控）：\(scene.name)")
+                        return true
+                    }
+                    if s.contains("Failed to be authenticated by the remote gateway") {
+                        authRejected = true
+                        break
+                    }
+                }
+                // UDP 仅用于失败回退检测；成功以日志 status=8 为准，避免在 status=8 前 1~2s 的 UDP 提前翻转窗口返回
+                if tick % 3 == 0, let v = inodeUdpState(coid: cid) {
+                    if v != 1 { sawActive = true }
+                    if v == 1 && sawActive { authRejected = true; break }
+                }
+            }
+
+            if authRejected && skippedPreQuery && round == 0 {
+                log("跳过预探测后连接被拒，清除缓存并补做一次协议预探测")
+                clearINodeV7Cache()
+                continue
+            }
+            log(authRejected ? "iNode 连接被网关拒绝或认证失败：\(scene.name)" : "iNode 连接超时：\(scene.name)")
+            return false
         }
-        log("iNode 连接超时：\(scene.name)")
         return false
     }
 
@@ -533,53 +685,80 @@ enum VPNCore {
             log("iNode 后台服务未运行")
             return false
         }
-        // UDP 状态查询按协议粒度返回在线状态：取场景状态做在线判断
-        func isOnline() -> Bool {
-            for s in scenes {
-                if let c = Int(s.coid), inodeUdpState(coid: c) == 2 { return true }
-            }
+        let st0 = iNodeStatus()
+        // 只对当前在线的 coid 做轻量 UDP 查询（单次 <1ms），避免全场景遍历及大日志兜底
+        var watchCoids = scenes.compactMap { Int($0.coid) }.filter { inodeUdpState(coid: $0) == 2 }
+        let allSceneCoids = Array(Set(scenes.compactMap { Int($0.coid) } + [7000]))
+        if watchCoids.isEmpty { watchCoids = allSceneCoids }
+        func isUdpOnline() -> Bool {
+            for c in watchCoids where inodeUdpState(coid: c) == 2 { return true }
             return false
         }
-        if !isOnline() && !iNodeStatus().connected {
+        // utun 已有隧道 IPv4 也说明隧道已建好（可能刚 Tunnel Build 完、厂家 status 尚未落 8），绝不能误判为「尚未连接」
+        if !isUdpOnline() && !st0.connected && !inodeTunnelIPv4Present() {
             log("iNode 尚未连接")
             releasePoolUnblockerAfterDisconnect()
             return true
         }
 
-        // 覆盖 7000...7025 内部连接编号区间以及所有已知场景编号
-        var candidates = Set(7000...7025)
-        for s in scenes { if let c = Int(s.coid) { candidates.insert(c) } }
+        let candidates = Set(allSceneCoids)
 
         // 断开期间保持护航进程存活，确保厂家 StopConn 触发的 EAD 收尾消息不会占死 NPIPE 线程
         ensureINodePoolUnblocker()
         log("无界面发送 iNode 断开指令…（官方登出通道）")
 
-        // 第一轮 UDP 登出
+        // 厂家在收到 logout.cgi 200 OK 后还会固定 sleep 4 秒才置 status=0；提前识别网关登出成功即视为完成
+        func finishCheck(_ s: String) -> Bool {
+            let sawShut = s.contains("svpn.cli.shut: success.")
+            var sawGwLogoutOk = false
+            if let r = s.range(of: "GET /_xml/logout.cgi") {
+                sawGwLogoutOk = s[r.upperBound...].contains("RspData HTTP/1.1 200 OK")
+            }
+            let sawStopSuccess = s.contains("StopConn: stop connection success")
+            if sawShut && sawGwLogoutOk { return true }
+            if sawStopSuccess && !isUdpOnline() { return true }
+            return false
+        }
+
+        if let tail = INodeLogTail() {
+            tail.mark()
+            _ = sendINodeUdpLogoff(coids: candidates)
+            let deadline = Date().addingTimeInterval(12)
+            while Date() < deadline {
+                usleep(200_000)
+                if finishCheck(tail.readNew()) {
+                    releasePoolUnblockerAfterDisconnect()
+                    log("iNode 已断开")
+                    return true
+                }
+            }
+            // 超时兜底：补发一次登出并轻量确认
+            _ = sendINodeUdpLogoff(coids: candidates)
+            let second = Date().addingTimeInterval(8)
+            while Date() < second {
+                usleep(300_000)
+                if !isUdpOnline() || finishCheck(tail.readNew()) {
+                    releasePoolUnblockerAfterDisconnect()
+                    log("iNode 已断开")
+                    return true
+                }
+            }
+            let ok = !isUdpOnline()
+            if ok { releasePoolUnblockerAfterDisconnect() }
+            return ok
+        }
+
         _ = sendINodeUdpLogoff(coids: candidates)
         let deadline = Date().addingTimeInterval(12)
         while Date() < deadline {
-            usleep(500_000)
-            if !isOnline() && !iNodeStatus().connected {
+            usleep(300_000)
+            if !isUdpOnline() {
                 releasePoolUnblockerAfterDisconnect()
                 log("iNode 已断开")
                 return true
             }
         }
-
-        // 第二轮补发一次再确认 8 秒
-        _ = sendINodeUdpLogoff(coids: candidates)
-        let second = Date().addingTimeInterval(8)
-        while Date() < second {
-            usleep(500_000)
-            if !isOnline() && !iNodeStatus().connected {
-                releasePoolUnblockerAfterDisconnect()
-                log("iNode 已断开")
-                return true
-            }
-        }
-        let ok = !isOnline() && !iNodeStatus().connected
-        if ok { releasePoolUnblockerAfterDisconnect() }
-        return ok
+        return !isUdpOnline()
     }
 
     // MARK: 在切换器中直接新增连接（iNode 场景 / UniVPN 项目）
