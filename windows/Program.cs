@@ -49,6 +49,13 @@ static class Program
             return CliRunner.Run(args);
         }
 
+        if (args.Length > 0 && args[0] == "--hud-demo")
+        {
+            string sub = args.Length > 1 ? args[1] : "cycle";
+            try { Console.WriteLine(IpcClient.Send("HUD_DEMO " + sub)); } catch (Exception ex) { Console.WriteLine("ERR: " + ex.Message); return 1; }
+            return 0;
+        }
+
         bool createdNew;
         using var mutex = new Mutex(true, MutexName, out createdNew);
         if (!createdNew) return 0;

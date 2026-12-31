@@ -29,7 +29,8 @@ public class TrayAppContext : ApplicationContext
     public TrayAppContext()
     {
         _uiInvoker = new Form { ShowInTaskbar = false, WindowState = FormWindowState.Minimized, FormBorderStyle = FormBorderStyle.FixedToolWindow };
-        _uiInvoker.CreateControl();
+        _ = _uiInvoker.Handle; // 强制在主 UI 线程创建句柄，确保 InvokeRequired/BeginInvoke 正确跨线程封送
+        TransitionHud.UiInvoke = UiInvoke;
 
         _iconOk = MakeDotIcon(Color.FromArgb(46, 204, 113));
         _iconIdle = MakeDotIcon(Color.FromArgb(149, 165, 166));
@@ -229,6 +230,7 @@ public class TrayAppContext : ApplicationContext
         if (_busy) return;
         _busy = true;
         _lastNotice = "正在连接…";
+        TransitionHud.ShowProgress($"正在连接 UniVPN：{selector}", "正在建立安全隧道，请稍候…", HudAccent.Blue);
         RefreshMenu();
         Task.Run(() =>
         {
@@ -241,7 +243,9 @@ public class TrayAppContext : ApplicationContext
             {
                 RefreshMenuInternal();
                 bool ok = result.StartsWith("已");
-                ShowBalloon(ok ? "UniVPN 连接/切换成功" : "UniVPN 提示", result);
+                TransitionHud.ShowResult(ok ? $"UniVPN 已连接：{selector}" : "UniVPN 连接未完成",
+                    ok ? "连接状态已更新" : ShortDetail(result), ok);
+                if (!ok) ShowBalloon("UniVPN 提示", result);
             });
         });
     }
@@ -252,6 +256,7 @@ public class TrayAppContext : ApplicationContext
         if (_busy) { tcs.SetResult("ERR: 正在执行另一个连接操作，请稍后再试"); return tcs.Task; }
         _busy = true;
         _lastNotice = "正在连接 " + selector + "…";
+        TransitionHud.ShowProgress($"正在连接 UniVPN：{selector}", "正在建立安全隧道，请稍候…", HudAccent.Blue);
         RefreshMenu();
         Task.Run(() =>
         {
@@ -260,9 +265,16 @@ public class TrayAppContext : ApplicationContext
                 string result = _mgr.Connect(selector, line => { _lastNotice = line; });
                 _lastNotice = result;
                 bool ok = result.StartsWith("已");
+                TransitionHud.ShowResult(ok ? $"UniVPN 已连接：{selector}" : "UniVPN 连接未完成",
+                    ok ? "连接状态已更新" : ShortDetail(result), ok);
+                if (!ok) ShowBalloon("UniVPN 提示", result);
                 tcs.SetResult((ok ? "OK: " : "ERR: ") + result);
             }
-            catch (Exception ex) { tcs.SetResult("ERR: " + ex.Message); }
+            catch (Exception ex)
+            {
+                TransitionHud.ShowResult("UniVPN 连接未完成", ShortDetail(ex.Message), false);
+                tcs.SetResult("ERR: " + ex.Message);
+            }
             finally
             {
                 _busy = false;
@@ -333,6 +345,7 @@ public class TrayAppContext : ApplicationContext
         if (_busy) return;
         _busy = true;
         _lastNotice = "正在连接 iNode " + sceneName + "…";
+        TransitionHud.ShowProgress($"正在连接 iNode：{sceneName}", "正在建立安全隧道，请稍候…", HudAccent.Blue);
         RefreshMenu();
         Task.Run(() =>
         {
@@ -344,7 +357,10 @@ public class TrayAppContext : ApplicationContext
             UiInvoke(() =>
             {
                 RefreshMenuInternal();
-                ShowBalloon(result.StartsWith("已连接") ? "iNode 已连接" : "iNode 提示", result);
+                bool ok = result.StartsWith("已连接");
+                TransitionHud.ShowResult(ok ? $"iNode 已连接：{sceneName}" : "iNode 连接未完成",
+                    ok ? "连接状态已更新" : ShortDetail(result), ok);
+                if (!ok) ShowBalloon("iNode 提示", result);
             });
         });
     }
@@ -353,13 +369,23 @@ public class TrayAppContext : ApplicationContext
     {
         if (_busy) return;
         _busy = true;
+        TransitionHud.ShowProgress("正在断开 iNode", "正在注销会话并清理虚拟网卡…", HudAccent.Orange);
         RefreshMenu();
         Task.Run(() =>
         {
-            string res = INodeKernel.Disconnect(line => { _lastNotice = line; });
+            string res;
+            try { res = INodeKernel.Disconnect(line => { _lastNotice = line; }); }
+            catch (Exception ex) { res = "iNode 断开异常：" + ex.Message; }
             _lastNotice = res;
             _busy = false;
-            UiInvoke(() => { RefreshMenuInternal(); ShowBalloon("iNode", res); });
+            UiInvoke(() =>
+            {
+                RefreshMenuInternal();
+                bool ok = res.StartsWith("已断开") || res.StartsWith("已");
+                TransitionHud.ShowResult(ok ? "iNode 已断开" : "iNode 断开未完成",
+                    ok ? "连接状态已更新" : ShortDetail(res), ok);
+                if (!ok) ShowBalloon("iNode", res);
+            });
         });
     }
 
@@ -382,26 +408,57 @@ public class TrayAppContext : ApplicationContext
     {
         if (_busy) return;
         _busy = true;
+        TransitionHud.ShowProgress("正在断开 UniVPN", "正在注销会话并清理虚拟网卡…", HudAccent.Orange);
         RefreshMenu();
         Task.Run(() =>
         {
-            string res = _mgr.Disconnect();
+            string res;
+            try { res = _mgr.Disconnect(); }
+            catch (Exception ex) { res = "断开异常：" + ex.Message; }
             _lastNotice = res;
             _busy = false;
-            UiInvoke(() => { RefreshMenuInternal(); ShowBalloon("UniVPN", res); });
+            UiInvoke(() =>
+            {
+                RefreshMenuInternal();
+                bool ok = res.StartsWith("已");
+                TransitionHud.ShowResult(ok ? "UniVPN 已断开" : "UniVPN 断开未完成",
+                    ok ? "连接状态已更新" : ShortDetail(res), ok);
+                if (!ok) ShowBalloon("UniVPN", res);
+            });
         });
     }
 
     public Task<string> DoDisconnectAsync()
     {
         var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (_busy) { tcs.SetResult("ERR: 正在执行另一个操作，请稍后再试"); return tcs.Task; }
+        _busy = true;
+        TransitionHud.ShowProgress("正在断开 UniVPN", "正在注销会话并清理虚拟网卡…", HudAccent.Orange);
         Task.Run(() =>
         {
-            try { string res = _mgr.Disconnect(); _lastNotice = res; tcs.SetResult("OK: " + res); }
-            catch (Exception ex) { tcs.SetResult("ERR: " + ex.Message); }
-            finally { UiInvoke(RefreshMenuInternal); }
+            try
+            {
+                string res = _mgr.Disconnect(); _lastNotice = res;
+                bool ok = res.StartsWith("已");
+                TransitionHud.ShowResult(ok ? "UniVPN 已断开" : "UniVPN 断开未完成",
+                    ok ? "连接状态已更新" : ShortDetail(res), ok);
+                tcs.SetResult("OK: " + res);
+            }
+            catch (Exception ex)
+            {
+                TransitionHud.ShowResult("UniVPN 断开未完成", ShortDetail(ex.Message), false);
+                tcs.SetResult("ERR: " + ex.Message);
+            }
+            finally { _busy = false; UiInvoke(RefreshMenuInternal); }
         });
         return tcs.Task;
+    }
+
+    private static string ShortDetail(string s)
+    {
+        if (string.IsNullOrWhiteSpace(s)) return "未完成操作，可查看托盘详情";
+        string line = s.Split('\n')[0].Trim();
+        return line.Length > 36 ? line.Substring(0, 36) + "…" : line;
     }
 
     private void ShowBalloon(string title, string text)
@@ -463,6 +520,7 @@ public class TrayAppContext : ApplicationContext
         _tray.Visible = false;
         _tray.Dispose();
         _iconOk?.Dispose(); _iconIdle?.Dispose();
+        TransitionHud.Shutdown();
         if (!_uiInvoker.IsDisposed) _uiInvoker.Dispose();
         ExitThread();
     }
@@ -515,12 +573,17 @@ public class TrayAppContext : ApplicationContext
             if (cmd.StartsWith("DISCONNECT_INODE", StringComparison.OrdinalIgnoreCase))
             {
                 if (_busy) return "ERR: 正在执行另一个操作，请稍后再试";
-                _busy = true; _lastNotice = "正在断开 iNode…"; RefreshMenu();
+                _busy = true; _lastNotice = "正在断开 iNode…";
+                TransitionHud.ShowProgress("正在断开 iNode", "正在注销会话并清理虚拟网卡…", HudAccent.Orange);
+                RefreshMenu();
                 try
                 {
                     string r = await Task.Run(() => INodeKernel.Disconnect());
                     _lastNotice = r;
-                    return (r.StartsWith("已断开") ? "OK: " : "ERR: ") + r;
+                    bool ok = r.StartsWith("已");
+                    TransitionHud.ShowResult(ok ? "iNode 已断开" : "iNode 断开未完成",
+                        ok ? "连接状态已更新" : ShortDetail(r), ok);
+                    return (ok ? "OK: " : "ERR: ") + r;
                 }
                 finally { _busy = false; RefreshMenu(); }
             }
@@ -528,14 +591,44 @@ public class TrayAppContext : ApplicationContext
             {
                 if (_busy) return "ERR: 正在执行另一个操作，请稍后再试";
                 string scene = cmd.Substring("CONNECT_INODE".Length).Trim().Trim('"');
-                _busy = true; _lastNotice = "正在连接 iNode " + scene + "…"; RefreshMenu();
+                _busy = true; _lastNotice = "正在连接 iNode " + scene + "…";
+                TransitionHud.ShowProgress($"正在连接 iNode：{scene}", "正在建立安全隧道，请稍候…", HudAccent.Blue);
+                RefreshMenu();
                 try
                 {
                     string r = await Task.Run(() => INodeKernel.Connect(scene, l => _lastNotice = l));
                     _lastNotice = r;
-                    return (r.StartsWith("已连接") ? "OK: " : "ERR: ") + r;
+                    bool ok = r.StartsWith("已连接");
+                    TransitionHud.ShowResult(ok ? $"iNode 已连接：{scene}" : "iNode 连接未完成",
+                        ok ? "连接状态已更新" : ShortDetail(r), ok);
+                    return (ok ? "OK: " : "ERR: ") + r;
                 }
                 finally { _busy = false; RefreshMenu(); }
+            }
+            if (cmd.StartsWith("HUD_DEMO", StringComparison.OrdinalIgnoreCase))
+            {
+                string mode = cmd.Length > 8 ? cmd.Substring(8).Trim() : "cycle";
+                UiInvoke(() =>
+                {
+                    if (mode == "fail")
+                    {
+                        TransitionHud.ShowResult("UniVPN 连接未完成", "未完成操作，可展开菜单查看详情", false);
+                    }
+                    else if (mode == "done")
+                    {
+                        TransitionHud.ShowResult("iNode 已连接：演示场景", "连接状态已更新", true);
+                    }
+                    else
+                    {
+                        TransitionHud.ShowProgress("正在连接 iNode：演示场景", "正在建立安全隧道，请稍候…", HudAccent.Blue);
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(4200);
+                            TransitionHud.ShowResult("iNode 已连接：演示场景", "连接状态已更新", true);
+                        });
+                    }
+                });
+                return "OK: hud demo";
             }
             if (cmd.StartsWith("DISCONNECT", StringComparison.OrdinalIgnoreCase))
                 return await DoDisconnectAsync();
