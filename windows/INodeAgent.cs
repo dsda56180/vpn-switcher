@@ -83,6 +83,7 @@ public static class INodeAgent
         // DACL 仅允许当前用户/管理员/SYSTEM；SACL 完整性标签允许 Medium IL（普通权限托盘）写入，拒绝 Low IL
         string sddl = $"D:(A;;GA;;;{ownerSid})(A;;GA;;;BA)(A;;GA;;;SY)S:(ML;;NW;;;ME)";
         AgentLog($"pipe acl for user={WindowsIdentity.GetCurrent().Name} ownerSid={ownerSid}");
+        GuiSuppression.StartLoop(msg => AgentLog(msg));
         var appCts = new CancellationTokenSource();
 
         // 每来一个连接就并发处理，长命令期间也能响应 ping 健康检查
