@@ -205,6 +205,17 @@ public static class INodeKernel
             Directory.CreateDirectory(qDir);
             Directory.CreateDirectory(outDir);
 
+            // 清理超过 5 分钟未被消费的孤儿结果文件，避免残留堆积
+            try
+            {
+                foreach (var stale in Directory.GetFiles(outDir, "*.json"))
+                {
+                    if ((DateTime.Now - File.GetLastWriteTime(stale)).TotalMinutes > 5)
+                        try { File.Delete(stale); } catch { }
+                }
+            }
+            catch { }
+
             string jobPs1 = Path.Combine(runnerDir, "job.ps1");
             if (!File.Exists(jobPs1)) KernelSetup.WriteRunnerScript(runnerDir);
 
@@ -229,14 +240,24 @@ public static class INodeKernel
 
                 var sw = Stopwatch.StartNew();
                 long lastKick = sw.ElapsedMilliseconds;
+                long onlineSinceMs = -1;
                 while (sw.ElapsedMilliseconds < timeoutMs)
                 {
-                    // 若检测到虚拟网卡已拿到隧道 IP，立即视为上线成功（厂家命令返回可能滞后几十秒）
+                    // 虚拟网卡拿到 IP 后，不要立刻返回丢下还在运行的 iNodeCmd（会产生孤儿结果文件并与下次调用重叠）；
+                    // 继续等待命令行收尾，但最多额外等 25 秒即可判定上线。
                     if (watchOnline && UniVpnManager.GetINodeStatus().connected)
                     {
-                        Thread.Sleep(2000);
-                        return new RunnerResponse { Stdout = "Success: iNode virtual NIC online" };
+                        if (onlineSinceMs < 0) onlineSinceMs = sw.ElapsedMilliseconds;
+                        if (sw.ElapsedMilliseconds - onlineSinceMs >= 25000)
+                        {
+                            return new RunnerResponse { Stdout = "Success: iNode virtual NIC online" };
+                        }
                     }
+                    else
+                    {
+                        onlineSinceMs = -1;
+                    }
+
                     if (File.Exists(outFile))
                     {
                         Thread.Sleep(150);
@@ -364,9 +385,31 @@ public static class INodeKernel
             bool explicitOk = resp.Stdout.Contains("Success:", StringComparison.OrdinalIgnoreCase) ||
                               authResult.Equals("success", StringComparison.OrdinalIgnoreCase);
 
-            bool explicitFail = resp.Stdout.Contains("Fail:", StringComparison.OrdinalIgnoreCase) ||
-                                authResult.Equals("failure", StringComparison.OrdinalIgnoreCase);
-            bool onlineNow = explicitOk || (!explicitFail && UniVpnManager.GetINodeStatus().connected) || (!explicitFail && string.IsNullOrEmpty(resp.Stdout) && WaitINodeOnline(8000));
+            // 明确的硬错误（网关不可达、找不到场景、参数错误、认证拒绝等）才允许直接判失败；
+            // 厂家 iNodeCmd 在隧道尚未完全建完时会提前输出无错误码的 "Fail: [0][]"，不能当作真实失败。
+            string combinedErr = errMsg + " " + resp.FailReason + " " + resultMsg + " " + resp.Stdout;
+            bool hardFail = !UniVpnManager.GetINodeStatus().connected &&
+                            (!string.IsNullOrWhiteSpace(errMsg) ||
+                             Regex.IsMatch(combinedErr, @"C[0-9]{4}", RegexOptions.IgnoreCase) ||
+                             (authResult.Equals("failure", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(resultMsg)));
+
+            bool onlineNow;
+            if (explicitOk)
+            {
+                onlineNow = WaitINodeStableOnline(6000, 4000);
+            }
+            else if (hardFail)
+            {
+                onlineNow = UniVpnManager.GetINodeStatus().connected && WaitINodeStableOnline(6000, 4000);
+            }
+            else
+            {
+                // 对无明确错误码的提前返回（如 Fail: [0][]、IPC 暂时繁忙、命令行超时），继续轮询等待隧道上线并确认稳定
+                onlineNow = UniVpnManager.GetINodeStatus().connected
+                    ? WaitINodeStableOnline(6000, 5000)
+                    : WaitINodeStableOnline(25000, 5000);
+            }
+
             if (onlineNow)
             {
                 SaveLastScene(target.SceneName);
@@ -378,7 +421,13 @@ public static class INodeKernel
                 : !string.IsNullOrEmpty(resp.FailReason) ? resp.FailReason
                 : !string.IsNullOrEmpty(resultMsg) ? resultMsg
                 : ExtractBracketMsg(resp.Stdout);
-            if (string.IsNullOrEmpty(reason)) reason = string.IsNullOrWhiteSpace(resp.Stdout) ? "内核未返回成功状态" : resp.Stdout;
+            if (string.IsNullOrEmpty(reason))
+            {
+                if (resp.Stdout.Contains("Fail:", StringComparison.OrdinalIgnoreCase))
+                    reason = "后台连接命令提前返回，隧道尚未建立成功（可稍后重试）";
+                else
+                    reason = string.IsNullOrWhiteSpace(resp.Stdout) ? "内核未返回成功状态" : resp.Stdout;
+            }
             return $"iNode 场景「{target.SceneName}」未上线：{reason}";
         }
         catch (Exception ex)
@@ -395,12 +444,22 @@ public static class INodeKernel
         return stdout.Length > 200 ? stdout.Substring(0, 200) : stdout;
     }
 
-    private static bool WaitINodeOnline(int maxMs)
+    // 持续观察网卡 IP：在 maxMs 内拿到 IP 后还需连续保持 stableMs 不消失，才确认为真实上线
+    private static bool WaitINodeStableOnline(int maxMs, int stableMs)
     {
         int waited = 0;
+        int onlineMs = 0;
         while (waited < maxMs)
         {
-            if (UniVpnManager.GetINodeStatus().connected) return true;
+            if (UniVpnManager.GetINodeStatus().connected)
+            {
+                onlineMs += 1000;
+                if (onlineMs >= stableMs) return true;
+            }
+            else
+            {
+                onlineMs = 0;
+            }
             Thread.Sleep(1000);
             waited += 1000;
         }
