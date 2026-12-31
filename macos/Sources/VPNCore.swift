@@ -341,6 +341,31 @@ enum VPNCore {
         return p
     }
 
+    // 官方认证参数/网关版本预查询（SslvpnMsgProc innerType=200 -> CSslVpnMgr::queryVpnAuthParam）。
+    // 直接连接（innerType=1）在厂家后台走的是 startConn(false)，依赖 CHttpsAuth 单例内存中已缓存的网关版本号；
+    // 机器或 AuthenMngService 重启后该缓存清零，会跳过版本探测退回老式 V3 login_submit.cgi，
+    // 被 7.0/60P 新固件网关以 HTTP 400 拒绝。连接前先发送一次 innerType=200 探测：
+    // 后台请求 /svpn/index.cgi 并跟随 302 到 /client_getinfo.cgi（Server: SSLVPN-Gateway/7.0），
+    // 从而把单例网关版本置为 7.0，随后连接自动走 V7 XML 认证（/_xml/login.cgi）。
+    private static func buildINodeAuthParamQueryPayload(coid: String, kv: [String: String]) -> [UInt8]? {
+        guard let cid = Int32(coid) else { return nil }
+        var q = [UInt8](repeating: 0, count: 0xeaf)
+        putI32LE(&q, 0, 200)
+        putI32LE(&q, 4, cid)
+        putI32LE(&q, 8, 0xea0)
+        // _SslvpnDomainListReq 起始偏移 S = 12
+        let S = 12
+        putI32LE(&q, S + 0x00, Int32(kv["AUTHTYPE"] ?? "15") ?? 15)
+        putI32LE(&q, S + 0x04, Int32(kv["REMOTEPOTR"] ?? "10444") ?? 10444)
+        let gw = (kv["STRREMOTEIP"] ?? "").components(separatedBy: ":").first ?? ""
+        putStr(&q, S + 0x08, gw, 64)
+        // 结构体 +0x578 为 AuthProto/TLS 协议标志：为 0 会导致握手 tlsv1 alert protocol version
+        putI32LE(&q, S + 0x578, 1)
+        putI32LE(&q, S + 0x57c, 0)
+        putI32LE(&q, S + 0x580, 0)
+        return q
+    }
+
     // MARK: - iNode NPIPE 线程池护航 + 官方 UDP 登出通道
 
     private static let inodePoolHelperDir = "/tmp/vpn-switcher-inode-rt"
@@ -469,6 +494,12 @@ enum VPNCore {
             return false
         }
         ensureINodePoolUnblocker()
+        if let qp = buildINodeAuthParamQueryPayload(coid: scene.coid, kv: kv) {
+            log("预探测 iNode 网关协议版本（自动识别 V7/V3）：\(scene.name)")
+            _ = sendINodeNpipe(msgId: 5, payload: qp)
+            // NPIPE 多工作线程并发消费，实测探测约 0.5s 完成；稍等单例版本号就绪后再发连接，避免两条消息并发执行
+            usleep(900_000)
+        }
         log("无界面发送 iNode 连接指令：\(scene.name)（coid=\(scene.coid)，无需启动官方窗口）")
         guard sendINodeNpipe(msgId: 5, payload: payload) else { return false }
 
