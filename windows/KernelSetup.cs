@@ -15,12 +15,14 @@ public class SetupRequest
 {
     public string Mode { get; set; } = "all"; // uni | inode | all
     public string RunnerDir { get; set; } = "";
+    public string AgentExePath { get; set; } = "";
 }
 
 public static class KernelSetup
 {
     public const string INodeServiceName = "INODE_SVR_SERVICE";
     public const string INodeTaskName = "VPNSwitcherINodeRunner";
+    public const string INodeAgentTaskName = INodeAgent.TaskName;
 
     public static string DefaultRunnerDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VPNSwitcher", "inode-runner");
@@ -210,7 +212,8 @@ public static class KernelSetup
         {
             string bin = GetExePathFromBinPath(GetServiceBinPath(INodeServiceName));
             inodeOk = ServiceExists(INodeServiceName) && !string.IsNullOrEmpty(bin) && File.Exists(bin)
-                      && TaskRunnerValid(INodeTaskName, Path.Combine(DefaultRunnerDir, "job.ps1"));
+                      && TaskRunnerValid(INodeTaskName, Path.Combine(DefaultRunnerDir, "job.ps1"))
+                      && TaskExists(INodeAgentTaskName);
         }
 
         if (uniOk && inodeOk) return (true, "OK");
@@ -220,7 +223,8 @@ public static class KernelSetup
         Directory.CreateDirectory(workDir);
         string reqPath = Path.Combine(workDir, "req.json");
         string resPath = Path.Combine(workDir, "res.json");
-        var req = new SetupRequest { Mode = mode, RunnerDir = DefaultRunnerDir };
+        string selfExeForSetup = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "VPNSwitcher.exe");
+        var req = new SetupRequest { Mode = mode, RunnerDir = DefaultRunnerDir, AgentExePath = selfExeForSetup };
 
         try
         {
@@ -458,6 +462,15 @@ public static class KernelSetup
                     string o = RunTool("schtasks.exe", new[] { "/Create", "/TN", INodeTaskName, "/TR", trArg, "/SC", "ONCE", "/ST", "00:00", "/RL", "HIGHEST", "/F" }, 20000, out int tc);
                     Log($"计划任务注册 exit={tc} {o.Trim()}");
                     if (tc != 0) { ok = false; errors.Add("iNode 免 UAC 执行计划任务创建失败：" + o.Trim()); }
+
+                    // 常驻高权限代理任务：登录自启 + 无执行时长上限 + IgnoreNew 防多开，平时连接/断开走命名管道直达
+                    string agentExe = string.IsNullOrWhiteSpace(req.AgentExePath) ? Path.Combine(AppContext.BaseDirectory, "VPNSwitcher.exe") : req.AgentExePath;
+                    if (!File.Exists(agentExe)) agentExe = Path.Combine(AppContext.BaseDirectory, "VPNSwitcher.exe");
+                    if (File.Exists(agentExe))
+                    {
+                        string agentMsg = RegisterINodeAgentTask(agentExe, startNow: true);
+                        Log("常驻内核代理任务：" + agentMsg);
+                    }
                 }
                 catch (Exception ex) { ok = false; errors.Add("计划任务配置异常：" + ex.Message); }
             }
@@ -468,6 +481,48 @@ public static class KernelSetup
             Ok = ok,
             Message = ok ? "内核服务与驱动已就绪（日志：" + string.Join(" | ", logLines) + "）" : string.Join("；", errors) + "。详情：" + string.Join(" | ", logLines)
         };
+    }
+
+    /// <summary>注册常驻高权限 iNode 代理计划任务（登录自启、无限运行时长、防多开），返回描述信息</summary>
+    public static string RegisterINodeAgentTask(string exePath, bool startNow)
+    {
+        try
+        {
+            Type schedType = Type.GetTypeFromProgID("Schedule.Service");
+            if (schedType == null) return "Task Scheduler COM 不可用";
+            dynamic svc = Activator.CreateInstance(schedType);
+            svc.Connect();
+            dynamic folder = svc.GetFolder("\\");
+
+            dynamic td = svc.NewTask(0);
+            td.Principal.UserId = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+            td.Principal.LogonType = 3; // TASK_LOGON_INTERACTIVE_TOKEN（使用当前用户交互令牌，已提权）
+            td.Principal.RunLevel = 1;  // TASK_RUNLEVEL_HIGHEST
+
+            td.Settings.Enabled = true;
+            td.Settings.ExecutionTimeLimit = "PT0S"; // 不限制常驻时长（默认 72 小时会被系统杀掉）
+            td.Settings.MultipleInstances = 2;       // TASK_INSTANCES_IGNORE_NEW
+            td.Settings.DisallowStartIfOnBatteries = false;
+            td.Settings.StopIfGoingOnBatteries = false;
+            td.Settings.AllowDemandStart = true;
+            td.Settings.RestartCount = 3;
+            td.Settings.RestartInterval = "PT1M";
+
+            td.Triggers.Create(9); // TASK_TRIGGER_LOGON
+
+            dynamic act = td.Actions.Create(0); // TASK_ACTION_EXEC
+            act.Path = exePath;
+            act.Arguments = "--inode-agent";
+            act.WorkingDirectory = Path.GetDirectoryName(exePath) ?? "";
+
+            folder.RegisterTaskDefinition(INodeAgentTaskName, td, 6, null, null, 3); // CREATE_OR_UPDATE
+            if (startNow) folder.GetTask(INodeAgentTaskName).Run(null);
+            return "已注册 " + INodeAgentTaskName + " -> " + exePath + (startNow ? "（已启动）" : "");
+        }
+        catch (Exception ex)
+        {
+            return "注册失败（将回退到临时任务通道）：" + ex.Message;
+        }
     }
 
     public static void WriteRunnerScript(string runnerDir)

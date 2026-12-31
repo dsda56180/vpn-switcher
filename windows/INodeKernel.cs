@@ -26,6 +26,7 @@ internal class RunnerResponse
     public string Stdout { get; set; } = "";
     public string Rini { get; set; } = "";
     public string FailReason { get; set; } = "";
+    public bool EarlyOnline { get; set; }
 }
 
 public static class INodeKernel
@@ -36,7 +37,19 @@ public static class INodeKernel
 
     public static string BundledDir => KernelSetup.BundledINodeDir;
 
+    private static string _cachedINodeDir = "";
+
     public static string ResolveINodeDir()
+    {
+        if (!string.IsNullOrEmpty(_cachedINodeDir) && Directory.Exists(_cachedINodeDir))
+            return _cachedINodeDir;
+
+        string resolved = ResolveINodeDirUncached();
+        if (!string.IsNullOrEmpty(resolved)) _cachedINodeDir = resolved;
+        return resolved;
+    }
+
+    private static string ResolveINodeDirUncached()
     {
         // 1) 已安装且在运行的 INODE_SVR_SERVICE 对应目录优先（保证 Data 与后台 iNodeCmn 一致）
         string svcExe = KernelSetup.GetExePathFromBinPath(KernelSetup.GetServiceBinPath(KernelSetup.INodeServiceName));
@@ -183,13 +196,25 @@ public static class INodeKernel
         return outp.Substring(4);
     }
 
+    private static DateTime _readyCacheTime = DateTime.MinValue;
+    private static string _readyCacheDir = "";
+
     public static (bool ok, string msg) EnsureINodeReady(Action<string> log = null)
     {
+        if (!string.IsNullOrEmpty(_readyCacheDir) &&
+            (DateTime.Now - _readyCacheTime).TotalMinutes < 5 &&
+            File.Exists(Path.Combine(_readyCacheDir, "iNodeCmd.exe")))
+        {
+            return (true, _readyCacheDir);
+        }
+
         var r = KernelSetup.EnsureReady("inode", log);
         if (!r.ok) return r;
         string dir = ResolveINodeDir();
         if (string.IsNullOrEmpty(dir) || !File.Exists(Path.Combine(dir, "iNodeCmd.exe")))
             return (false, "未找到 iNode 内核运行目录（iNodeCmd.exe 不存在）");
+        _readyCacheDir = dir;
+        _readyCacheTime = DateTime.Now;
         return (true, dir);
     }
 
@@ -199,6 +224,54 @@ public static class INodeKernel
     {
         lock (_cmdLock)
         {
+            // 优先走常驻高权限命名管道代理（毫秒级派发，无需每次冷启动 PowerShell）
+            var viaAgent = TryInvokeViaAgent(inoDir, args, timeoutMs, watchOnline);
+            if (viaAgent != null) return viaAgent;
+
+            // 回退：旧版 PowerShell 队列计划任务通道（兼容尚未升级任务环境）
+            return InvokeINodeCmdLegacy(inoDir, args, timeoutMs, watchOnline);
+        }
+    }
+
+    private static RunnerResponse TryInvokeViaAgent(string inoDir, List<string> args, int timeoutMs, bool watchOnline)
+    {
+        int cmdTimeout = watchOnline ? Math.Min(timeoutMs, 90000) : timeoutMs;
+        var req = new AgentRequest
+        {
+            Action = "run",
+            INodeDir = inoDir,
+            Args = args.ToArray(),
+            TimeoutMs = cmdTimeout,
+            WatchOnline = watchOnline,
+            MinLogTime = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+        };
+
+        // 1) 代理已在运行：直连命名管道（800ms 内连不上说明未启动）
+        try
+        {
+            var r = INodeAgent.SendRequest(req, 800, cmdTimeout + 20000);
+            if (r != null)
+                return new RunnerResponse { Stdout = r.Stdout ?? "", Rini = r.Rini ?? "", FailReason = r.FailReason ?? "", EarlyOnline = r.EarlyOnline };
+        }
+        catch (TimeoutException) { }
+        catch (Exception) { }
+
+        // 2) 代理未启动：尝试拉起一次计划任务并等待管道上线（最多 12 秒）
+        if (INodeAgent.TryEnsureAgentRunning(12000))
+        {
+            try
+            {
+                var r = INodeAgent.SendRequest(req, 2000, cmdTimeout + 20000);
+                if (r != null)
+                    return new RunnerResponse { Stdout = r.Stdout ?? "", Rini = r.Rini ?? "", FailReason = r.FailReason ?? "", EarlyOnline = r.EarlyOnline };
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    private static RunnerResponse InvokeINodeCmdLegacy(string inoDir, List<string> args, int timeoutMs, bool watchOnline = false)
+    {
             string runnerDir = KernelSetup.DefaultRunnerDir;
             string qDir = Path.Combine(runnerDir, "queue");
             string outDir = Path.Combine(runnerDir, "out");
@@ -288,7 +361,6 @@ public static class INodeKernel
                 try { if (File.Exists(outFile)) File.Delete(outFile); } catch { }
                 try { if (File.Exists(reqFile)) File.Delete(reqFile); } catch { }
             }
-        }
     }
 
     private static string IniGet(string ini, string key)
@@ -342,13 +414,10 @@ public static class INodeKernel
 
         try
         {
-            // 若刚执行过断开，给厂家守护进程清理路由的时间，避免查询连接信息 IPC 超时误报 C1008
+            // 若刚执行过断开，按后台状态驱动等待清理完成（最短 4 秒，替代原先固定 12 秒干等）
             double sinceDisc = (DateTime.Now - _lastDisconnectDone).TotalSeconds;
             if (sinceDisc < 12)
-            {
-                log($"[iNode] 上次断开的路由清理收尾中，等待 {Math.Ceiling(12 - sinceDisc)} 秒后再发起连接…");
-                Thread.Sleep(TimeSpan.FromSeconds(Math.Ceiling(12 - sinceDisc)));
-            }
+                WaitDaemonReadyForConnect(maxWaitMs: 8000, minSettleMs: 4000, log: log);
 
             log($"[iNode] 正在准备连接场景「{target.SceneName}」…");
             // 若已有 iNode 在线会话，先下线
@@ -356,7 +425,7 @@ public static class INodeKernel
             {
                 log("[iNode] 当前已有 iNode 连接，先断开旧连接…");
                 DisconnectInternal(inoDir, scenes, null, log);
-                Thread.Sleep(8000);
+                WaitDaemonReadyForConnect(maxWaitMs: 6000, minSettleMs: 2500, log: log);
             }
 
             string pwdPlain = DecryptPassword(inoDir, target.EncPassword);
@@ -374,8 +443,8 @@ public static class INodeKernel
             if (!UniVpnManager.GetINodeStatus().connected &&
                 (resp.Stdout.Contains("C1008", StringComparison.OrdinalIgnoreCase) || IniGet(resp.Rini, "ErrMsg").Contains("C1008")))
             {
-                log("[iNode] 厂家后台连接查询忙（C1008），8 秒后自动重试一次…");
-                Thread.Sleep(8000);
+                log("[iNode] 厂家后台连接查询忙（C1008），4 秒后自动重试一次…");
+                Thread.Sleep(4000);
                 resp = InvokeINodeCmd(inoDir, args, 150000, watchOnline: true);
             }
 
@@ -394,13 +463,18 @@ public static class INodeKernel
                              (authResult.Equals("failure", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(resultMsg)));
 
             bool onlineNow;
-            if (explicitOk)
+            if (resp.EarlyOnline)
             {
-                onlineNow = WaitINodeStableOnline(6000, 4000);
+                // 代理已按厂家日志 BUILD SUCCESSFULLY 且确认网卡 IPv4 在线才提前放行
+                onlineNow = UniVpnManager.GetINodeStatus().connected || WaitINodeStableOnline(5000, 1500);
+            }
+            else if (explicitOk)
+            {
+                onlineNow = WaitINodeStableOnline(5000, 2500);
             }
             else if (hardFail)
             {
-                onlineNow = UniVpnManager.GetINodeStatus().connected && WaitINodeStableOnline(6000, 4000);
+                onlineNow = UniVpnManager.GetINodeStatus().connected && WaitINodeStableOnline(4000, 2500);
             }
             else
             {
@@ -444,7 +518,7 @@ public static class INodeKernel
         return stdout.Length > 200 ? stdout.Substring(0, 200) : stdout;
     }
 
-    // 持续观察网卡 IP：在 maxMs 内拿到 IP 后还需连续保持 stableMs 不消失，才确认为真实上线
+    // 持续观察网卡 IP：在 maxMs 内拿到 IP 后还需连续保持 stableMs 不消失，才确认为真实上线（每 500ms 采样）
     private static bool WaitINodeStableOnline(int maxMs, int stableMs)
     {
         int waited = 0;
@@ -453,17 +527,36 @@ public static class INodeKernel
         {
             if (UniVpnManager.GetINodeStatus().connected)
             {
-                onlineMs += 1000;
+                onlineMs += 500;
                 if (onlineMs >= stableMs) return true;
             }
             else
             {
                 onlineMs = 0;
             }
-            Thread.Sleep(1000);
-            waited += 1000;
+            Thread.Sleep(500);
+            waited += 500;
         }
         return false;
+    }
+
+    // 状态驱动等待后台就绪：网卡 IP 已清理且无残留 iNodeCmd 运行，满足最短缓冲后立即放行
+    private static void WaitDaemonReadyForConnect(int maxWaitMs, int minSettleMs, Action<string> log = null)
+    {
+        var sw = Stopwatch.StartNew();
+        bool announced = false;
+        while (sw.ElapsedMilliseconds < maxWaitMs)
+        {
+            bool nicClean = !UniVpnManager.GetINodeStatus().connected;
+            bool noCmd = Process.GetProcessesByName("iNodeCmd").Length == 0;
+            if (nicClean && noCmd && sw.ElapsedMilliseconds >= minSettleMs) return;
+            if (sw.ElapsedMilliseconds >= 1500 && !announced)
+            {
+                announced = true;
+                log?.Invoke("[iNode] 正在等待厂家后台完成上次路由清理…");
+            }
+            Thread.Sleep(400);
+        }
     }
 
     private static bool DisconnectInternal(string inoDir, List<INodeSceneInfo> scenes, string preferredScene, Action<string> log)
@@ -487,15 +580,19 @@ public static class INodeKernel
         bool ok = resp.Stdout.Contains("Success:", StringComparison.OrdinalIgnoreCase) ||
                   authResult.Equals("success", StringComparison.OrdinalIgnoreCase);
 
-        // 等待虚拟网卡 IP 消失，再留 3 秒缓冲给后台清理路由
+        // 每 400ms 探测虚拟网卡 IP 是否消失（一消失立刻继续，不再干等满 15 秒）
         bool gone = !UniVpnManager.GetINodeStatus().connected;
-        for (int i = 0; i < 15 && !gone; i++)
+        int waited = 0;
+        while (!gone && waited < 10000)
         {
-            Thread.Sleep(1000);
+            Thread.Sleep(400);
+            waited += 400;
             gone = !UniVpnManager.GetINodeStatus().connected;
         }
+        // 断开命令收尾确认后仅留 1 秒最小缓冲给后台清路由（原固定 3 秒）
+        for (int i = 0; i < 8 && Process.GetProcessesByName("iNodeCmd").Length > 0; i++) Thread.Sleep(300);
+        Thread.Sleep(1000);
         _lastDisconnectDone = DateTime.Now;
-        Thread.Sleep(3000);
         return gone || ok;
     }
 

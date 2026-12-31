@@ -190,7 +190,7 @@ $readmeLines = @(
   '',
   '注意事项：',
   '- 软件会在程序目录 .token-holder 下创建无窗口占位副本（文件名 UniVPN.exe）供厂家 UniVPN 服务获取当前用户 token，断开或退出时自动回收。',
-  '- iNode 无界面控制通过程序在首次授权时注册的当前用户高权限计划任务调用厂家 iNodeCmd.exe 完成，平时调用不再反复弹 UAC，也不需要 iNode 窗口常驻。',
+  '- iNode 无界面控制通过程序在首次授权时注册的常驻高权限内核代理（命名管道通信、登录自启）直接调用厂家 iNodeCmd.exe 完成，平时连接/断开不再冷启动 PowerShell 或反复弹 UAC，也不需要 iNode 窗口常驻。',
   '- 若同时打开厂家官方界面和本切换器，两者共用同一后台服务，请勿同时连接不同项目。'
 )
 [System.IO.File]::WriteAllText("$pkgDir\使用说明.txt", ($readmeLines -join "`r`n") + "`r`n", [System.Text.UTF8Encoding]::new($true))

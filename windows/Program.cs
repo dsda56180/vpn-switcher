@@ -28,6 +28,26 @@ static class Program
             while (true) { Thread.Sleep(60000); }
         }
 
+        if (args.Length > 0 && args[0] == "--inode-agent")
+        {
+            return INodeAgent.RunServer();
+        }
+
+        if (args.Length > 0 && args[0] == "--inode-agent-ping")
+        {
+            try
+            {
+                var r = INodeAgent.SendRequest(new AgentRequest { Action = "ping" }, 1000, 3000);
+                Console.WriteLine(r != null && r.Ok ? "OK: agent pipe alive" : "FAIL: " + (r?.Error ?? "no reply"));
+                return r != null && r.Ok ? 0 : 2;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("FAIL: " + ex.Message);
+                return 2;
+            }
+        }
+
         if (args.Length >= 3 && args[0] == "--elevated-add-inode")
         {
             string msg = INodeConnectionAdder.PerformElevatedWrite(args[1]);
